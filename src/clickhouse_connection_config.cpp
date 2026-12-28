@@ -75,7 +75,7 @@ void ClickhouseConnectionConfig::SetOption(const string &key_p, const string &va
 	} else if (key == "database") {
 		database = value;
 	} else if (key == "secure") {
-		secure = ParseBoolean(key, value) ? 1 : 0;
+		secure = ParseBoolean(key, value);
 	} else if (key == "ca_cert") {
 		ca_cert = value;
 	} else if (key == "skip_verify") {
@@ -193,7 +193,7 @@ void ClickhouseConnectionConfig::ApplyUri(const string &uri) {
 	bool secure_scheme = StringUtil::StartsWith(uri, "clickhouses://");
 	auto rest = uri.substr(secure_scheme ? 14 : 13);
 	if (secure_scheme) {
-		secure = 1;
+		secure = true;
 	}
 
 	// Rule (documented since it is more lenient than RFC 3986): the authority is bounded by the first
@@ -283,10 +283,7 @@ void ClickhouseConnectionConfig::ApplyUri(const string &uri) {
 }
 
 bool ClickhouseConnectionConfig::IsSecure() const {
-	if (secure == -1) {
-		return port == 9440;
-	}
-	return secure == 1;
+	return secure.value_or(port == 9440);
 }
 
 uint16_t ClickhouseConnectionConfig::GetPort() const {

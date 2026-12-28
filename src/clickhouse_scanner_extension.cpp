@@ -32,11 +32,11 @@ static void ClickhouseClientVersionFunction(DataChunk &args, ExpressionState &st
 }
 
 static void SetClickhouseDebugPrintQueries(ClientContext &context, SetScope scope, Value &parameter) {
-	ClickhouseConnection::SetDebugPrintQueries(BooleanValue::Get(parameter));
+	ClickhouseConnection::SetDebugPrintQueries(!parameter.IsNull() && BooleanValue::Get(parameter));
 }
 
 static void SetClickhouseInsertBlockSize(ClientContext &context, SetScope scope, Value &parameter) {
-	if (UBigIntValue::Get(parameter) == 0) {
+	if (!parameter.IsNull() && UBigIntValue::Get(parameter) == 0) {
 		throw InvalidInputException("ch_insert_block_size must be greater than 0");
 	}
 }
@@ -74,6 +74,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	StorageExtension::Register(config, "clickhouse_scanner", storage_extension);
 	StorageExtension::Register(config, "clickhouse", storage_extension);
 
+	// the defaults below are the only ones: ClickhouseUtils::GetSetting() falls back to them
 	dbconnector::pool::ConnectionPoolConfig default_pool_config;
 	config.AddExtensionOption("ch_debug_show_queries", "DEBUG SETTING: print all queries sent to ClickHouse to stdout",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), SetClickhouseDebugPrintQueries);

@@ -18,23 +18,17 @@
 
 namespace duckdb {
 
-static string TransformComparison(ExpressionType type) {
+string ClickhouseFilterPushdown::ComparisonOperator(ExpressionType type) {
 	switch (type) {
 	case ExpressionType::COMPARE_EQUAL:
-		return "=";
 	case ExpressionType::COMPARE_NOTEQUAL:
-		return "!=";
 	case ExpressionType::COMPARE_LESSTHAN:
-		return "<";
 	case ExpressionType::COMPARE_GREATERTHAN:
-		return ">";
 	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-		return "<=";
 	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
-		return ">=";
+		return ExpressionTypeToOperator(type);
 	default:
-		throw NotImplementedException("ClickHouse filter pushdown: unsupported comparison %s",
-		                              EnumUtil::ToString(type));
+		throw NotImplementedException("unsupported comparison %s", EnumUtil::ToString(type));
 	}
 }
 
@@ -48,18 +42,6 @@ static bool IsOrderedComparison(ExpressionType type) {
 	default:
 		return false;
 	}
-}
-
-//! toDate32(...) clamps rather than errors on an out-of-range argument (e.g. toDate32('1850-01-01') silently
-//! becomes 1900-01-01): pushing a comparison against a date outside this range would then match/exclude rows
-//! ClickHouse itself would not. [1900-01-01, 2299-12-31] is ClickHouse's own Date32 range -- the widest either
-//! Date or Date32 (whichever the filtered column actually is) can ever store, so an in-range check here is safe
-//! regardless of which of the two the column turns out to be (Date's own range, 1970-01-01..2149-06-06, is a
-//! subset of it).
-static bool DateInPushdownRange(date_t date) {
-	static const date_t MIN_PUSHDOWN_DATE = Date::FromDate(1900, 1, 1);
-	static const date_t MAX_PUSHDOWN_DATE = Date::FromDate(2299, 12, 31);
-	return date >= MIN_PUSHDOWN_DATE && date <= MAX_PUSHDOWN_DATE;
 }
 
 string ClickhouseFilterPushdown::TransformConstant(const Value &value) {
@@ -96,7 +78,7 @@ string ClickhouseFilterPushdown::TransformConstant(const Value &value) {
 		if (!date.IsFinite()) {
 			throw NotImplementedException("ClickHouse filter pushdown: infinite dates are not supported");
 		}
-		if (!DateInPushdownRange(date)) {
+		if (!ClickhouseTypes::IsInDate32Range(date)) {
 			// CONSTANT_COMPARISON folds this to an exact predicate before ever calling TransformConstant (see
 			// TryFoldUnrepresentableComparison); reachable here only from IN_FILTER, which drops values that
 			// throw NotImplementedException instead of mistranslating them
@@ -161,8 +143,8 @@ static string TryFoldUnrepresentableComparison(const string &column, ExpressionT
 		if (!date.IsFinite()) {
 			return FoldOutOfBoundsComparison(column, comparison_type, date == date_t::ninfinity());
 		}
-		if (!DateInPushdownRange(date)) {
-			return FoldOutOfBoundsComparison(column, comparison_type, date < Date::FromDate(1900, 1, 1));
+		if (!ClickhouseTypes::IsInDate32Range(date)) {
+			return FoldOutOfBoundsComparison(column, comparison_type, date < ClickhouseTypes::MinDate32());
 		}
 		return string();
 	}
@@ -191,53 +173,15 @@ static bool IsVarcharCastOfColumnReference(const Expression &expr) {
 	return child_class == ExpressionClass::BOUND_REF || child_class == ExpressionClass::BOUND_COLUMN_REF;
 }
 
-static bool IsColumnSubject(const Expression &expr) {
-	return ExpressionFilter::IsSimpleFilterColumnRef(expr);
-}
-
-static bool IsRuntimeHintExpression(const Expression &expr) {
-	return ExpressionFilter::ContainsInternalFunction(expr, TableFilterDynamicFun::Name) ||
-	       ExpressionFilter::ContainsInternalFunction(expr, TableFilterBloomFilterFun::Name) ||
-	       ExpressionFilter::ContainsInternalFunction(expr, TableFilterPrefixRangeFun::Name);
-}
-
-static string TransformExpressionFilter(const string &column, const Expression &expr);
-
-string ClickhouseFilterPushdown::TransformFilter(const string &column, const TableFilter &filter) {
-	return TransformFilter(column, filter, LogicalType::INVALID);
-}
-
-string ClickhouseFilterPushdown::TransformFilter(const string &column, const TableFilter &filter,
-                                                 const LogicalType &column_type) {
-	if (filter.filter_type == TableFilterType::EXPRESSION_FILTER) {
-		if (ExpressionFilter::IsOptionalFilter(filter) || ExpressionFilter::IsRootOptionalFilter(filter)) {
-			return string();
-		}
-		if (ExpressionFilter::GetRootOptionalDynamicFilterData(filter)) {
-			return string();
-		}
-		return TransformExpressionFilter(column, *ExpressionFilter::GetExpressionFilter(filter, "clickhouse").expr);
-	}
-	switch (filter.filter_type) {
-	case TableFilterType::LEGACY_OPTIONAL_FILTER:
-		return string();
-	case TableFilterType::LEGACY_DYNAMIC_FILTER:
-	case TableFilterType::LEGACY_BLOOM_FILTER:
-	case TableFilterType::LEGACY_PREFIX_RANGE_FILTER:
-		return string();
-	default:
-		break;
-	}
-	auto type = column_type.IsValid() ? column_type : LogicalType::VARCHAR;
-	auto converted = ExpressionFilter::FromTableFilter(filter, type);
-	return TransformExpressionFilter(column, *converted->expr);
+bool ClickhouseFilterPushdown::IsRuntimeHint(const Expression &expr) {
+	return expr.GetExpressionClass() != ExpressionClass::BOUND_CONJUNCTION &&
+	       (ExpressionFilter::ContainsInternalFunction(expr, TableFilterDynamicFun::Name) ||
+	        ExpressionFilter::ContainsInternalFunction(expr, TableFilterBloomFilterFun::Name) ||
+	        ExpressionFilter::ContainsInternalFunction(expr, TableFilterPrefixRangeFun::Name));
 }
 
 static string TransformExpressionFilter(const string &column, const Expression &expr) {
-	if (ExpressionFilter::IsOptionalExpression(expr) || ExpressionFilter::IsRootOptionalExpression(expr)) {
-		return string();
-	}
-	if (IsRuntimeHintExpression(expr) && expr.GetExpressionClass() != ExpressionClass::BOUND_CONJUNCTION) {
+	if (ExpressionFilter::IsOptionalExpression(expr) || ClickhouseFilterPushdown::IsRuntimeHint(expr)) {
 		return string();
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
@@ -265,7 +209,7 @@ static string TransformExpressionFilter(const string &column, const Expression &
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
 		auto &op_expr = expr.Cast<BoundOperatorExpression>();
 		auto &children = op_expr.GetChildren();
-		if (children.size() == 1 && IsColumnSubject(*children[0])) {
+		if (children.size() == 1 && ExpressionFilter::IsSimpleFilterColumnRef(*children[0])) {
 			if (expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL) {
 				return column + " IS NULL";
 			}
@@ -315,10 +259,10 @@ static string TransformExpressionFilter(const string &column, const Expression &
 			if (constant.type().id() == LogicalTypeId::UUID && IsOrderedComparison(comparison_type)) {
 				// ClickHouse orders UUIDs by their second 64-bit half first; its canonical lowercase text orders
 				// exactly like DuckDB's UUID
-				return "toString(" + column + ") " + TransformComparison(comparison_type) + " " +
-				       ClickhouseUtils::QuoteLiteral(constant.ToString());
+				return "toString(" + column + ") " + ClickhouseFilterPushdown::ComparisonOperator(comparison_type) +
+				       " " + ClickhouseUtils::QuoteLiteral(constant.ToString());
 			}
-			return column + " " + TransformComparison(comparison_type) + " " +
+			return column + " " + ClickhouseFilterPushdown::ComparisonOperator(comparison_type) + " " +
 			       ClickhouseFilterPushdown::TransformConstant(constant);
 		}
 		if (comparison_type == ExpressionType::COMPARE_EQUAL || comparison_type == ExpressionType::COMPARE_NOTEQUAL) {
@@ -333,13 +277,17 @@ static string TransformExpressionFilter(const string &column, const Expression &
 			if (other && other->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
 				auto &constant = other->Cast<BoundConstantExpression>();
 				if (!constant.GetValue().IsNull() && constant.GetValue().type().id() == LogicalTypeId::VARCHAR) {
-					auto op = comparison_type == ExpressionType::COMPARE_EQUAL ? " = " : " != ";
-					return column + op + ClickhouseUtils::QuoteLiteral(StringValue::Get(constant.GetValue()));
+					return column + " " + ClickhouseFilterPushdown::ComparisonOperator(comparison_type) + " " +
+					       ClickhouseUtils::QuoteLiteral(StringValue::Get(constant.GetValue()));
 				}
 			}
 		}
 	}
 	throw NotImplementedException("ClickHouse filter pushdown: unsupported expression filter %s", expr.ToString());
+}
+
+string ClickhouseFilterPushdown::TransformFilter(const string &column, const TableFilter &filter) {
+	return TransformExpressionFilter(column, *ExpressionFilter::GetExpressionFilter(filter, "clickhouse").expr);
 }
 
 string ClickhouseFilterPushdown::TransformFilters(const vector<column_t> &column_ids,
@@ -355,7 +303,7 @@ string ClickhouseFilterPushdown::TransformFilters(const vector<column_t> &column
 			throw InternalException("ClickHouse filter pushdown: unexpected filter on a virtual column");
 		}
 		auto column = ClickhouseUtils::QuoteIdentifier(columns[column_id].name);
-		auto condition = TransformFilter(column, entry.Filter(), columns[column_id].type);
+		auto condition = TransformFilter(column, entry.Filter());
 		if (!condition.empty()) {
 			conditions.push_back(condition);
 		}

@@ -1,10 +1,12 @@
 #pragma once
 
 #include "clickhouse_types.hpp"
+#include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 
 namespace duckdb {
+class Expression;
 
 class ClickhouseFilterPushdown {
 public:
@@ -27,8 +29,13 @@ public:
 	//! bloom, prefix-range) enforced by the operator that created it, not by the scan. Throws for a *required*
 	//! filter that cannot be translated -- it never silently drops one.
 	static string TransformFilter(const string &column, const TableFilter &filter);
-	static string TransformFilter(const string &column, const TableFilter &filter, const LogicalType &column_type);
+	//! `value` (not NULL) as a ClickHouse literal. Throws NotImplementedException for a value without an exact one
 	static string TransformConstant(const Value &value);
+	//! The ClickHouse operator of a comparison: =, !=, <, >, <= or >=. Throws NotImplementedException for any other
+	static string ComparisonOperator(ExpressionType type);
+	//! Whether `expr` is a runtime (dynamic, bloom or prefix-range) filter. A conjunction is not one itself, whatever
+	//! it holds: its children have to be checked one by one
+	static bool IsRuntimeHint(const Expression &expr);
 };
 
 } // namespace duckdb

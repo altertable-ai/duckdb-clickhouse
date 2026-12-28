@@ -1,10 +1,10 @@
 #include "clickhouse_connection.hpp"
 
 #include "clickhouse_error_codes.hpp"
+#include "clickhouse_utils.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/printer.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/main/client_context.hpp"
 
 #include <fstream>
 
@@ -16,59 +16,11 @@ std::atomic<bool> ClickhouseConnection::debug_print_queries {false};
 static constexpr const char *LOW_CARDINALITY_SETTING = "low_cardinality_allow_in_native_format";
 static constexpr auto PING_AFTER_IDLE = std::chrono::seconds(30);
 
-static bool IsUpperSnakeCase(const string &value) {
-	if (value.empty()) {
-		return false;
-	}
-	bool has_alpha = false;
-	for (auto c : value) {
-		if (c >= 'A' && c <= 'Z') {
-			has_alpha = true;
-		} else if (!((c >= '0' && c <= '9') || c == '_')) {
-			return false;
-		}
-	}
-	return has_alpha;
-}
-
-//! Some ClickHouse exception paths embed the symbolic error code name at the end of display_text, e.g.
-//! "DB::Exception: Table default.t doesn't exist. (UNKNOWN_TABLE)" -- verified this is NOT the case for
-//! a native-protocol connection to a plain (non-distributed) ClickHouse 25.8 server, where display_text
-//! is always just "DB::Exception: <message>" with no trailing "(NAME)"; that annotation turned out to be
-//! something clickhouse-client's terminal formatter adds locally from the numeric code, not something
-//! ClickHouse puts on the wire. So: try to extract a trailing "(NAME)" token first (in case some other
-//! server version or a wrapped/distributed-query exception does include one), then fall back to our own
-//! code -> name table (see clickhouse_error_codes.hpp), and only fall back to error.name (just the
-//! exception class, e.g. "DB::Exception") if the code itself is unrecognized.
+//! The symbolic name of the error code. The server does not send it (see clickhouse_error_codes.hpp); for a code the
+//! table does not know, the exception's class name, e.g. "DB::Exception"
 static string ErrorCodeName(const clickhouse::Exception &error) {
-	const string &text = error.display_text;
-	idx_t end = text.size();
-	for (int attempt = 0; attempt < 3; attempt++) {
-		// only a "(NAME)" anchored to the end (ignoring trailing whitespace) counts -- a parenthesized token
-		// elsewhere in a long message (e.g. a syntax error echoing the offending token, "... (THIS): ...")
-		// is not the symbolic error code
-		while (end > 0 && StringUtil::CharacterIsSpace(text[end - 1])) {
-			end--;
-		}
-		if (end == 0 || text[end - 1] != ')') {
-			break;
-		}
-		auto close = end - 1;
-		auto open = text.rfind('(', close);
-		if (open == string::npos) {
-			break;
-		}
-		auto candidate = text.substr(open + 1, close - open - 1);
-		if (IsUpperSnakeCase(candidate)) {
-			return candidate;
-		}
-		end = open;
-	}
-	auto looked_up = ClickhouseErrorCodeName(error.code);
-	if (looked_up[0] != '\0') {
-		return looked_up;
-	}
-	return error.name;
+	string name = ClickhouseErrorCodeName(error.code);
+	return name.empty() ? error.name : name;
 }
 
 //! Strips a leading "DB::Exception: " so it is not duplicated after "ClickHouse error N (NAME): "
@@ -81,15 +33,8 @@ static string StripExceptionPrefix(const string &display_text) {
 }
 
 ClickhouseTimeouts ClickhouseTimeouts::FromContext(ClientContext &context) {
-	ClickhouseTimeouts result;
-	Value value;
-	if (context.TryGetCurrentSetting("ch_connect_timeout_ms", value) && !value.IsNull()) {
-		result.connect_timeout_ms = UBigIntValue::Get(value);
-	}
-	if (context.TryGetCurrentSetting("ch_receive_timeout_ms", value) && !value.IsNull()) {
-		result.receive_timeout_ms = UBigIntValue::Get(value);
-	}
-	return result;
+	return {ClickhouseUtils::GetSetting(context, "ch_connect_timeout_ms").GetValue<uint64_t>(),
+	        ClickhouseUtils::GetSetting(context, "ch_receive_timeout_ms").GetValue<uint64_t>()};
 }
 
 //! vcpkg's OpenSSL does not know where the operating system keeps its CA bundle
@@ -172,7 +117,7 @@ void ClickhouseConnection::SetDebugPrintQueries(bool print) {
 	debug_print_queries = print;
 }
 
-vector<std::pair<string, string>> ClickhouseConnection::ExtensionQuerySettings() {
+ClickhouseQuerySettings ClickhouseConnection::ExtensionQuerySettings() {
 	// transform_null_in = 1 would make a bare x NOT IN (...) true for a NULL x (DuckDB: NULL, the row is kept).
 	// ClickhouseExpression::InList guards every IN / NOT IN against it, in the count and the statement alike. The pins
 	// reach only ordinary queries: DELETE and ALTER TABLE … UPDATE run with the server's default profile as loaded at
@@ -205,7 +150,7 @@ vector<std::pair<string, string>> ClickhouseConnection::ExtensionQuerySettings()
 }
 
 clickhouse::Query ClickhouseConnection::MakeQuery(const string &sql,
-                                                  const vector<std::pair<string, string>> &query_settings) const {
+                                                  const ClickhouseQuerySettings &query_settings) const {
 	clickhouse::Query query(sql);
 	for (auto &setting : config.settings) {
 		// IMPORTANT makes the server reject unknown settings instead of silently ignoring them
@@ -242,7 +187,7 @@ void ClickhouseConnection::RethrowAsDuckDBException(const string &sql) {
 	}
 }
 
-void ClickhouseConnection::BeginQuery(const string &sql, const vector<std::pair<string, string>> &query_settings) {
+void ClickhouseConnection::BeginQuery(const string &sql, const ClickhouseQuerySettings &query_settings) {
 	if (debug_print_queries) {
 		Printer::Print(sql + "\n");
 	}
@@ -275,29 +220,38 @@ void ClickhouseConnection::Cancel() {
 	}
 }
 
-bool ClickhouseConnection::IsQueryRunning() const {
-	return client->IsSelecting();
-}
-
 vector<clickhouse::Block> ClickhouseConnection::Query(const string &sql,
-                                                      const vector<std::pair<string, string>> &query_settings) {
+                                                      const ClickhouseQuerySettings &query_settings) {
 	vector<clickhouse::Block> result;
 	BeginQuery(sql, query_settings);
-	while (true) {
-		auto block = NextBlock();
-		if (!block) {
-			break;
-		}
+	while (auto block = NextBlock()) {
 		result.push_back(std::move(*block));
 	}
 	return result;
 }
 
-bool ClickhouseConnection::Execute(const string &sql) {
-	return Execute(sql, {});
+vector<clickhouse::Block> ClickhouseConnection::ExtensionQuery(const string &sql,
+                                                               const ClickhouseQuerySettings &overrides) {
+	auto settings = ExtensionQuerySettings();
+	settings.insert(settings.end(), overrides.begin(), overrides.end());
+	return Query(sql, settings);
 }
 
-bool ClickhouseConnection::Execute(const string &sql, const vector<std::pair<string, string>> &query_settings) {
+uint64_t ClickhouseConnection::ExtensionCount(const string &sql, const ClickhouseQuerySettings &overrides) {
+	for (auto &block : ExtensionQuery(sql, overrides)) {
+		if (block.GetRowCount() == 0) {
+			continue;
+		}
+		auto column = block[0]->As<clickhouse::ColumnUInt64>();
+		if (!column) {
+			break;
+		}
+		return column->At(0);
+	}
+	throw InvalidInputException("ClickHouse did not return a count for: %s", sql);
+}
+
+bool ClickhouseConnection::Execute(const string &sql, const ClickhouseQuerySettings &query_settings) {
 	BeginQuery(sql, query_settings);
 	while (auto block = NextBlock()) {
 		if (block->GetRowCount() > 0) {
@@ -308,8 +262,7 @@ bool ClickhouseConnection::Execute(const string &sql, const vector<std::pair<str
 	return true;
 }
 
-clickhouse::Block ClickhouseConnection::BeginInsert(const string &sql,
-                                                    const vector<std::pair<string, string>> &query_settings) {
+clickhouse::Block ClickhouseConnection::BeginInsert(const string &sql, const ClickhouseQuerySettings &query_settings) {
 	if (debug_print_queries) {
 		Printer::Print(sql + "\n");
 	}
@@ -344,16 +297,6 @@ void ClickhouseConnection::EndInsert() {
 	}
 }
 
-void ClickhouseConnection::AbortInsert() {
-	if (client->IsInserting()) {
-		broken = true;
-	}
-}
-
-bool ClickhouseConnection::IsInserting() const {
-	return client->IsInserting();
-}
-
 bool ClickhouseConnection::IsHealthy() {
 	if (broken || client->IsSelecting() || client->IsInserting()) {
 		return false;
@@ -370,10 +313,6 @@ bool ClickhouseConnection::IsHealthy() {
 		broken = true;
 		return false;
 	}
-}
-
-bool ClickhouseConnection::IsBroken() const {
-	return broken;
 }
 
 } // namespace duckdb

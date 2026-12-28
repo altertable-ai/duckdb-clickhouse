@@ -47,7 +47,7 @@ public:
 	shared_ptr<ClickhouseConnectionPool> GetConnectionPoolPtr() {
 		return connection_pool;
 	}
-	//! Throws ClickhouseUtils::ThrowReadOnly() if this database was attached with READ_ONLY. DuckDB's own
+	//! Throws PermissionException if this database was attached with READ_ONLY. DuckDB's own
 	//! read-only check runs only after physical planning; PlanInsert/PlanDelete/PlanUpdate/PlanCreateTableAs/
 	//! PlanMergeInto are invoked during physical planning itself, so DuckDB's check never gets a chance to run
 	//! for them and this extension must check first. Also used by the INSERT sink and clickhouse_execute(),
@@ -55,8 +55,12 @@ public:
 	void ThrowIfReadOnly() const;
 	//! Starts a write to this database: checks that it is writable, takes a pooled connection and only then --
 	//! once something can actually be sent -- marks the current transaction as written, so a ROLLBACK warns.
-	//! Every write path (clickhouse_execute(), the INSERT sink) starts here.
+	//! Every write path (clickhouse_execute(), DDL, UPDATE/DELETE, the INSERT sink) starts here.
 	ClickhousePoolConnection StartWrite(ClientContext &context);
+	//! Runs a statement that may change databases, tables or columns: StartWrite(), ClickhouseConnection::Execute()
+	//! (whose result it returns), then ClearCache() -- also when the statement failed
+	bool ExecuteAndClearCache(ClientContext &context, const string &sql,
+	                          const ClickhouseQuerySettings &query_settings = {});
 	//! Forgets all cached databases, tables and columns. The forgotten entries are retired rather than freed: they stay
 	//! alive until every DuckDB transaction active on this database at the time of the call has ended (see
 	//! ClickhouseTransactionManager)
@@ -67,9 +71,7 @@ public:
 	//! The shared_ptr owning the cached schema entry for the ClickHouse database `name`; null once the
 	//! cache has been cleared. Lets a bound scan keep its schema -- and therefore the table entry that
 	//! schema's table set owns -- alive past a ClearCache() for longer than retirement does, i.e. beyond the
-	//! end of the transaction (see ClickhouseScanBindData::lifetime); and lets a DDL method of a schema entry keep
-	//! `this` alive across the ClearCache() it triggers (belt-and-braces: retirement already does, see
-	//! ClickhouseTransactionManager).
+	//! end of the transaction (see ClickhouseScanBindData::lifetime).
 	shared_ptr<CatalogEntry> GetSchemaEntryOwner(const Identifier &name);
 
 	void Initialize(bool load_builtin) override;

@@ -1,15 +1,14 @@
 #pragma once
 
 #include "clickhouse_types.hpp"
-#include "duckdb/common/index_vector.hpp"
 #include "duckdb/execution/physical_operator.hpp"
+#include "duckdb/planner/expression.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 
 namespace duckdb {
 class ClickhouseCatalog;
 class ClickhouseTableEntry;
 class ClickhouseInsertGlobalState;
-class LogicalInsert;
 struct CreateTableInfo;
 
 //! One column an INSERT writes: the ClickHouse column, and the input chunk column holding its values
@@ -48,12 +47,12 @@ public:
 	//! CTAS only: the table to create
 	unique_ptr<CreateTableInfo> create_info;
 
-	//! The columns an INSERT with this column_index_map writes (every column when the map is empty), in table order.
-	//! Throws for columns that cannot be inserted into
+	//! The columns an INSERT writes, in table order; the input chunk always has one column per table column. A null
+	//! entry in `bound_defaults` (LogicalInsert's, by column) marks a column the statement does not list, left to
+	//! ClickHouse's own DEFAULT; every column is written when it is empty (CTAS). Throws for columns that cannot be
+	//! inserted into
 	static vector<ClickhouseInsertColumn> GetInsertColumns(ClickhouseTableEntry &table,
-	                                                       const physical_index_vector_t<idx_t> &column_index_map);
-	//! DuckDB 2.0 no longer stores column_index_map on LogicalInsert; reconstruct listed columns from bound_defaults
-	static vector<ClickhouseInsertColumn> GetInsertColumns(ClickhouseTableEntry &table, const LogicalInsert &op);
+	                                                       const vector<unique_ptr<Expression>> &bound_defaults);
 	static string BuildInsertQuery(ClickhouseTableEntry &table, const vector<ClickhouseInsertColumn> &columns);
 
 	//! Starts the ClickHouse INSERT: resolves the attached database again, takes a connection through

@@ -1,7 +1,7 @@
 #include "storage/clickhouse_connection_pool.hpp"
 
+#include "clickhouse_utils.hpp"
 #include "duckdb/common/exception.hpp"
-#include "duckdb/main/client_context.hpp"
 
 namespace duckdb {
 
@@ -24,38 +24,27 @@ bool ClickhouseConnectionPool::CheckConnectionHealthy(ClickhouseConnection &conn
 }
 
 void ClickhouseConnectionPool::ResetConnection(ClickhouseConnection &connection) {
-	if (connection.IsQueryRunning()) {
-		connection.Cancel();
-	}
+	// nothing to reset: a healthy connection is idle, and queries leave no session state behind
 }
 
 bool ClickhouseConnectionPool::TryRecoverConnection(ClickhouseConnection &connection) {
-	if (connection.IsQueryRunning()) {
-		connection.Cancel();
-	}
-	return !connection.IsBroken() && !connection.IsQueryRunning() && !connection.IsInserting();
+	connection.Cancel();
+	return connection.IsHealthy();
 }
 
 dbconnector::pool::ConnectionPoolConfig ClickhouseConnectionPool::PoolConfigFromContext(ClientContext &context) {
 	dbconnector::pool::ConnectionPoolConfig result;
-	Value value;
-	if (context.TryGetCurrentSetting("ch_pool_acquire_mode", value) && !value.IsNull()) {
-		try {
-			result.acquire_mode = dbconnector::pool::AcquireModeHelpers::FromString(value.ToString());
-		} catch (std::exception &ex) {
-			throw InvalidInputException("Invalid ch_pool_acquire_mode \"%s\": expected force, wait or try",
-			                            value.ToString());
-		}
+	auto acquire_mode = ClickhouseUtils::GetSetting(context, "ch_pool_acquire_mode").ToString();
+	try {
+		result.acquire_mode = dbconnector::pool::AcquireModeHelpers::FromString(acquire_mode);
+	} catch (std::exception &ex) {
+		throw InvalidInputException("Invalid ch_pool_acquire_mode \"%s\": expected force, wait or try", acquire_mode);
 	}
-	if (context.TryGetCurrentSetting("ch_pool_max_connections", value) && !value.IsNull()) {
-		result.max_connections = UBigIntValue::Get(value);
-	}
-	if (context.TryGetCurrentSetting("ch_pool_wait_timeout_millis", value) && !value.IsNull()) {
-		result.wait_timeout_millis = UBigIntValue::Get(value);
-	}
-	if (context.TryGetCurrentSetting("ch_pool_idle_timeout_millis", value) && !value.IsNull()) {
-		result.idle_timeout_millis = UBigIntValue::Get(value);
-	}
+	result.max_connections = ClickhouseUtils::GetSetting(context, "ch_pool_max_connections").GetValue<uint64_t>();
+	result.wait_timeout_millis =
+	    ClickhouseUtils::GetSetting(context, "ch_pool_wait_timeout_millis").GetValue<uint64_t>();
+	result.idle_timeout_millis =
+	    ClickhouseUtils::GetSetting(context, "ch_pool_idle_timeout_millis").GetValue<uint64_t>();
 	return result;
 }
 

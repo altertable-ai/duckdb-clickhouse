@@ -69,6 +69,12 @@ CALL clickhouse_execute('ch', 'THIS IS NOT SQL');
 ----
 ClickHouse error 62 (SYNTAX_ERROR)
 
+# the error name comes from the error code, not from user text that looks like one at the end of the message
+statement error
+CALL clickhouse_execute('ch', 'CREATE TABLE w_exec.e (a Int32) ENGINE = `x (FOO)`');
+----
+ClickHouse error 56 (UNKNOWN_STORAGE): Unknown table engine x (FOO)
+
 statement error
 CALL clickhouse_execute('ch', NULL);
 ----

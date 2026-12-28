@@ -13,8 +13,9 @@ namespace duckdb {
 ClickhouseTableEntry::ClickhouseTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info,
                                            vector<ClickhouseColumnInfo> columns, optional_idx approx_rows,
                                            string engine, string column_collision)
-    : TableCatalogEntry(catalog, schema, info), columns(std::move(info.columns)), clickhouse_columns(std::move(columns)),
-      approx_rows(approx_rows), engine(std::move(engine)), column_collision(std::move(column_collision)) {
+    : TableCatalogEntry(catalog, schema, info), columns(std::move(info.columns)),
+      clickhouse_columns(std::move(columns)), approx_rows(approx_rows), engine(std::move(engine)),
+      column_collision(std::move(column_collision)) {
 }
 
 void ClickhouseTableEntry::ThrowIfColumnsCollide() const {
@@ -62,7 +63,7 @@ TableFunction ClickhouseTableEntry::GetScanFunction(ClientContext &context, uniq
 	return ClickhouseScanFunction();
 }
 
-//! Marks user SET/INSERT values so PlanUpdate can tell them from DuckDB 2.0's rewritten SET col = DEFAULT
+//! The alias marking a user assignment (see IsUserAssignment())
 static const Identifier USER_ASSIGNMENT_ALIAS("clickhouse_user_assignment");
 
 unique_ptr<Expression> ClickhouseTableEntry::GetDefaultExpressionForColumn(ClientContext &context,
@@ -74,6 +75,10 @@ unique_ptr<Expression> ClickhouseTableEntry::GetDefaultExpressionForColumn(Clien
 	    TableCatalogEntry::GetDefaultExpressionForColumn(context, input_type, result_type, binding, constant_value);
 	expr->SetAlias(USER_ASSIGNMENT_ALIAS);
 	return expr;
+}
+
+bool ClickhouseTableEntry::IsUserAssignment(const Expression &expr) {
+	return expr.HasAlias() && expr.GetAlias() == USER_ASSIGNMENT_ALIAS;
 }
 
 TableStorageInfo ClickhouseTableEntry::GetStorageInfo(ClientContext &context) {

@@ -3,6 +3,8 @@
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/pair.hpp"
 
+#include <optional>
+
 namespace duckdb {
 
 //! Everything needed to open a ClickHouse connection. Built from (in order) a secret, the ATTACH path and the
@@ -14,8 +16,8 @@ struct ClickhouseConnectionConfig {
 	string user = "default";
 	string password;
 	string database = "default";
-	//! -1 = not set (secure when port is 9440), 0 = false, 1 = true
-	int8_t secure = -1;
+	//! Not set: secure when port is 9440
+	std::optional<bool> secure;
 	string ca_cert;
 	bool skip_verify = false;
 	//! lz4, zstd or none

@@ -20,6 +20,9 @@ public:
 	unique_ptr<Expression> GetDefaultExpressionForColumn(ClientContext &context, const LogicalType &input_type,
 	                                                     const LogicalType &result_type, ColumnBinding binding,
 	                                                     const Expression &constant_value) const override;
+	//! Whether `expr` is a value the user wrote in SET or VALUES (marked by GetDefaultExpressionForColumn()), as
+	//! opposed to the column default DuckDB substitutes for SET col = DEFAULT
+	static bool IsUserAssignment(const Expression &expr);
 	const ColumnList &GetColumns() const override {
 		return columns;
 	}
@@ -34,9 +37,6 @@ public:
 	//! the first column of each colliding group only, so it does not break its whole database; scanning or
 	//! inserting into it fails here with this error. ALTER TABLE still works on it, e.g. to rename a column
 	void ThrowIfColumnsCollide() const;
-	optional_idx GetApproxRows() const {
-		return approx_rows;
-	}
 	const string &GetEngine() const {
 		return engine;
 	}

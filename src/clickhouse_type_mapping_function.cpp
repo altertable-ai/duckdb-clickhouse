@@ -1,5 +1,6 @@
 #include "clickhouse_type_mapping_function.hpp"
 
+#include "clickhouse_run_once.hpp"
 #include "clickhouse_types.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 
@@ -11,7 +12,6 @@ struct ClickhouseTypeMappingData : public TableFunctionData {
 	bool nullable = false;
 	bool pushdown = false;
 	bool readable = true;
-	bool finished = false;
 };
 
 static unique_ptr<FunctionData> TypeMappingBind(ClientContext &context, TableFunctionBindInput &input,
@@ -35,21 +35,21 @@ static unique_ptr<FunctionData> TypeMappingBind(ClientContext &context, TableFun
 }
 
 static void TypeMappingFunction(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &data = data_p.bind_data->CastNoConst<ClickhouseTypeMappingData>();
-	if (data.finished) {
+	if (!ClickhouseRunOnceState::IsFirstCall(data_p)) {
 		return;
 	}
+	auto &data = data_p.bind_data->Cast<ClickhouseTypeMappingData>();
 	output.SetValue(0, 0, Value(data.duckdb_type));
 	output.SetValue(1, 0, Value(data.read_expression));
 	output.SetValue(2, 0, Value::BOOLEAN(data.nullable));
 	output.SetValue(3, 0, Value::BOOLEAN(data.pushdown));
 	output.SetValue(4, 0, Value::BOOLEAN(data.readable));
 	output.SetCardinality(1);
-	data.finished = true;
 }
 
 ClickhouseTypeMappingFunction::ClickhouseTypeMappingFunction()
-    : TableFunction("clickhouse_type_mapping", {LogicalType::VARCHAR}, TypeMappingFunction, TypeMappingBind) {
+    : TableFunction("clickhouse_type_mapping", {LogicalType::VARCHAR}, TypeMappingFunction, TypeMappingBind,
+                    ClickhouseRunOnceState::Init) {
 }
 
 } // namespace duckdb
