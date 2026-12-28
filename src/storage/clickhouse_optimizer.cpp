@@ -3,7 +3,6 @@
 #include "clickhouse_filter_pushdown.hpp"
 #include "clickhouse_scanner.hpp"
 #include "clickhouse_utils.hpp"
-#include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
@@ -42,15 +41,12 @@ static bool AllFiltersPushed(LogicalGet &get, const ClickhouseScanBindData &bind
 		if (proj_idx >= column_ids.size()) {
 			return false;
 		}
-		auto column_id = column_ids[proj_idx].GetPrimaryIndex();
-		if (IsVirtualColumn(column_id) || column_id >= bind_data.columns.size() || !bind_data.filter_pushdown ||
-		    !ClickhouseTypes::SupportsFilterPushdown(bind_data.columns[column_id].type_node)) {
+		auto column = bind_data.GetFilterableColumn(column_ids[proj_idx].GetPrimaryIndex());
+		if (!column) {
 			return false;
 		}
 		try {
-			ClickhouseFilterPushdown::TransformFilter(
-			    ClickhouseUtils::QuoteIdentifier(bind_data.columns[column_id].name), entry.Filter(),
-			    bind_data.columns[column_id].type);
+			ClickhouseFilterPushdown::TransformFilter(ClickhouseUtils::QuoteIdentifier(column->name), entry.Filter());
 		} catch (const NotImplementedException &) {
 			// a required filter DuckDB cannot translate: ClickHouse would not enforce it, so a LIMIT applied
 			// server-side could return the wrong rows
@@ -130,42 +126,48 @@ static string BuildOrderByClause(vector<BoundOrderByNode> &orders, LogicalOperat
 	return " ORDER BY " + StringUtil::Join(keys, ", ");
 }
 
+static string LimitClause(idx_t limit, idx_t offset) {
+	auto clause = " LIMIT " + to_string(limit);
+	return offset > 0 ? clause + " OFFSET " + to_string(offset) : clause;
+}
+
+//! Moves `op`, a LIMIT or TOP_N directly above a ClickHouse scan, into that scan. False when it has to stay in DuckDB
+static bool TryPushLimit(LogicalOperator &op) {
+	auto &child = *op.children[0];
+	auto get = FindClickhouseScan(child);
+	if (!get) {
+		return false;
+	}
+	auto &bind_data = get->bind_data->Cast<ClickhouseScanBindData>();
+	if (!bind_data.limit_clause.empty() || !AllFiltersPushed(*get, bind_data)) {
+		return false;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_TOP_N) {
+		auto &top_n = op.Cast<LogicalTopN>();
+		auto order_by = BuildOrderByClause(top_n.orders, child, *get, bind_data);
+		if (order_by.empty()) {
+			return false;
+		}
+		bind_data.order_by_clause = order_by;
+		bind_data.limit_clause = LimitClause(top_n.limit, top_n.offset);
+		return true;
+	}
+	auto &limit = op.Cast<LogicalLimit>();
+	auto has_offset = limit.offset_val.Type() != LimitNodeType::UNSET;
+	if (limit.limit_val.Type() != LimitNodeType::CONSTANT_VALUE ||
+	    (has_offset && limit.offset_val.Type() != LimitNodeType::CONSTANT_VALUE)) {
+		return false;
+	}
+	bind_data.limit_clause =
+	    LimitClause(limit.limit_val.GetConstantValue(), has_offset ? limit.offset_val.GetConstantValue() : 0);
+	return true;
+}
+
 static void OptimizeRecursive(unique_ptr<LogicalOperator> &op) {
-	if (op->type == LogicalOperatorType::LOGICAL_TOP_N) {
-		auto &top_n = op->Cast<LogicalTopN>();
-		auto get = FindClickhouseScan(*op->children[0]);
-		if (get) {
-			auto &bind_data = get->bind_data->Cast<ClickhouseScanBindData>();
-			if (bind_data.limit_clause.empty() && AllFiltersPushed(*get, bind_data)) {
-				auto order_by = BuildOrderByClause(top_n.orders, *op->children[0], *get, bind_data);
-				if (!order_by.empty()) {
-					bind_data.order_by_clause = order_by;
-					bind_data.limit_clause = " LIMIT " + to_string(top_n.limit);
-					if (top_n.offset > 0) {
-						bind_data.limit_clause += " OFFSET " + to_string(top_n.offset);
-					}
-					op = std::move(op->children[0]);
-					return;
-				}
-			}
-		}
-	} else if (op->type == LogicalOperatorType::LOGICAL_LIMIT) {
-		auto &limit = op->Cast<LogicalLimit>();
-		auto get = FindClickhouseScan(*op->children[0]);
-		auto constant_limit = limit.limit_val.Type() == LimitNodeType::CONSTANT_VALUE;
-		auto offset_type = limit.offset_val.Type();
-		auto constant_offset = offset_type == LimitNodeType::CONSTANT_VALUE || offset_type == LimitNodeType::UNSET;
-		if (get && constant_limit && constant_offset) {
-			auto &bind_data = get->bind_data->Cast<ClickhouseScanBindData>();
-			if (bind_data.limit_clause.empty() && AllFiltersPushed(*get, bind_data)) {
-				bind_data.limit_clause = " LIMIT " + to_string(limit.limit_val.GetConstantValue());
-				if (offset_type == LimitNodeType::CONSTANT_VALUE && limit.offset_val.GetConstantValue() > 0) {
-					bind_data.limit_clause += " OFFSET " + to_string(limit.offset_val.GetConstantValue());
-				}
-				op = std::move(op->children[0]);
-				return;
-			}
-		}
+	auto is_limit = op->type == LogicalOperatorType::LOGICAL_TOP_N || op->type == LogicalOperatorType::LOGICAL_LIMIT;
+	if (is_limit && TryPushLimit(*op)) {
+		op = std::move(op->children[0]);
+		return;
 	}
 	for (auto &child : op->children) {
 		OptimizeRecursive(child);
@@ -173,12 +175,9 @@ static void OptimizeRecursive(unique_ptr<LogicalOperator> &op) {
 }
 
 void ClickhouseOptimizer::Optimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
-	Value enabled;
-	if (input.context.TryGetCurrentSetting("ch_order_pushdown", enabled) && !enabled.IsNull() &&
-	    !BooleanValue::Get(enabled)) {
-		return;
+	if (ClickhouseUtils::GetSetting(input.context, "ch_order_pushdown").GetValue<bool>()) {
+		OptimizeRecursive(plan);
 	}
-	OptimizeRecursive(plan);
 }
 
 } // namespace duckdb

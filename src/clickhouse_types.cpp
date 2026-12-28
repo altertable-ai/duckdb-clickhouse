@@ -470,12 +470,13 @@ bool ClickhouseTypes::SupportsPushdown(const ClickhouseTypeNode &node) {
 	if (GetDecimalInfo(type, width, scale)) {
 		return width <= 38;
 	}
-	if (type.name == "DateTime64") {
+	auto precision = DateTimePrecision(type);
+	if (precision.IsValid()) {
 		// a precision above 6 is floor-truncated to DuckDB's microseconds on read, so a pushed comparison
 		// would be evaluated by ClickHouse at the column's own (higher) precision, matching/excluding rows
 		// differently than DuckDB's own truncated value would. DateTime64() without an explicit precision
 		// defaults to 3 in ClickHouse, well within range.
-		return ParseIntegerLiteral(type, 0, 3) <= 6;
+		return precision.GetIndex() <= 6;
 	}
 	return PUSHDOWN_TYPES.find(type.name) != PUSHDOWN_TYPES.end();
 }
@@ -537,6 +538,20 @@ optional_idx ClickhouseTypes::DecimalScale(const ClickhouseTypeNode &node) {
 	idx_t width;
 	idx_t scale;
 	return GetDecimalInfo(node, width, scale) ? optional_idx(scale) : optional_idx();
+}
+
+date_t ClickhouseTypes::MinDate32() {
+	static const auto MIN_DATE = Date::FromDate(1900, 1, 1);
+	return MIN_DATE;
+}
+
+date_t ClickhouseTypes::MaxDate32() {
+	static const auto MAX_DATE = Date::FromDate(2299, 12, 31);
+	return MAX_DATE;
+}
+
+bool ClickhouseTypes::IsInDate32Range(date_t date) {
+	return date >= MinDate32() && date <= MaxDate32();
 }
 
 ClickhouseColumnInfo ClickhouseColumnInfo::Create(const string &name, const string &clickhouse_type) {

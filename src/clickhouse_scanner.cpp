@@ -32,18 +32,9 @@ namespace duckdb {
 // Bind data
 //===--------------------------------------------------------------------===//
 unique_ptr<FunctionData> ClickhouseScanBindData::Copy() const {
-	auto result = make_uniq<ClickhouseScanBindData>();
-	result->pool = pool;
-	result->table_entry = table_entry;
-	result->lifetime = lifetime;
-	result->database = database;
-	result->table = table;
-	result->query = query;
-	result->columns = columns;
-	result->approx_rows = approx_rows;
-	result->filter_pushdown = filter_pushdown;
-	result->order_by_clause = order_by_clause;
-	result->limit_clause = limit_clause;
+	auto result = make_uniq<ClickhouseScanBindData>(*this);
+	// describes this bind's own latest execution
+	result->last_sql.clear();
 	return std::move(result);
 }
 
@@ -54,24 +45,26 @@ bool ClickhouseScanBindData::Equals(const FunctionData &other_p) const {
 	       order_by_clause == other.order_by_clause && limit_clause == other.limit_clause;
 }
 
+optional_ptr<const ClickhouseColumnInfo> ClickhouseScanBindData::GetFilterableColumn(column_t column_id) const {
+	if (!filter_pushdown || IsVirtualColumn(column_id) || column_id >= columns.size() ||
+	    !ClickhouseTypes::SupportsFilterPushdown(columns[column_id].type_node)) {
+		return nullptr;
+	}
+	return columns[column_id];
+}
+
 //===--------------------------------------------------------------------===//
 // State
 //===--------------------------------------------------------------------===//
 //! One ClickHouse query per scan. Workers take turns pulling blocks from it (under `lock`) and convert them in
 //! parallel.
 struct ClickhouseScanGlobalState : public GlobalTableFunctionState {
-	~ClickhouseScanGlobalState() override {
-		// the scan stopped early (LIMIT reached, error, interrupt): stop the server-side query
-		if (connection && connection->IsQueryRunning()) {
-			connection->Cancel();
-		}
-	}
-
 	idx_t MaxThreads() const override {
 		return max_threads;
 	}
 
 	mutex lock;
+	//! When the scan stops early (LIMIT reached, error, interrupt), giving this back to the pool cancels the query
 	ClickhousePoolConnection connection;
 	string sql;
 	vector<string> column_names;
@@ -134,15 +127,21 @@ string ClickhouseScanFunction::BuildQuery(const ClickhouseScanBindData &bind_dat
 	return sql;
 }
 
-void ClickhouseScanFunction::SetReturnTypes(const ClickhouseScanBindData &bind_data, vector<LogicalType> &return_types,
-                                            vector<Identifier> &names) {
-	for (auto &column : bind_data.columns) {
-		names.push_back(Identifier(column.name));
-		return_types.push_back(column.type);
+void ClickhouseScanFunction::BindColumns(ClickhouseScanBindData &bind_data, const vector<clickhouse::Block> &blocks,
+                                         vector<LogicalType> &return_types, vector<Identifier> &names) {
+	for (auto &block : blocks) {
+		auto column_names = block[0]->As<clickhouse::ColumnString>();
+		auto column_types = block[1]->As<clickhouse::ColumnString>();
+		for (size_t row = 0; row < block.GetRowCount(); row++) {
+			auto column = ClickhouseColumnInfo::Create(string(column_names->At(row)), string(column_types->At(row)));
+			names.emplace_back(column.name);
+			return_types.push_back(column.type);
+			bind_data.columns.push_back(std::move(column));
+		}
 	}
 }
 
-bool ClickhouseScanFunction::IsClickhouseScan(const string &function_name) {
+bool ClickhouseScanFunction::IsClickhouseScan(const Identifier &function_name) {
 	return function_name == "clickhouse_scan" || function_name == "clickhouse_query";
 }
 
@@ -290,19 +289,11 @@ static optional_ptr<TableCatalogEntry> ClickhouseGetTableEntry(optional_ptr<cons
 
 //! DuckDB only hands us filters on columns for which this returns true; it evaluates all others itself
 static bool ClickhouseSupportsPushdownType(const FunctionData &bind_data_p, idx_t column_index) {
-	auto &bind_data = bind_data_p.Cast<ClickhouseScanBindData>();
-	if (!bind_data.filter_pushdown || column_index >= bind_data.columns.size()) {
-		return false;
-	}
-	return ClickhouseTypes::SupportsFilterPushdown(bind_data.columns[column_index].type_node);
+	return bind_data_p.Cast<ClickhouseScanBindData>().GetFilterableColumn(column_index) != nullptr;
 }
 
 bool ClickhouseScanFunction::FilterPushdownEnabled(ClientContext &context) {
-	Value value;
-	if (context.TryGetCurrentSetting("ch_filter_pushdown", value) && !value.IsNull()) {
-		return BooleanValue::Get(value);
-	}
-	return true;
+	return ClickhouseUtils::GetSetting(context, "ch_filter_pushdown").GetValue<bool>();
 }
 
 //! `CAST(<column> AS VARCHAR)`, unwrapped to the column reference inside, or null when expr isn't that shape
@@ -322,23 +313,14 @@ static const BoundColumnRefExpression *AsVarcharCastOfColumnRef(const Expression
 }
 
 //! Resolves a BoundColumnRefExpression to its ClickHouse column, when that column may have filters pushed down
-static optional_idx ResolvePushdownableColumn(const LogicalGet &get, const ClickhouseScanBindData &bind_data,
-                                              const BoundColumnRefExpression &column_ref) {
-	if (!bind_data.filter_pushdown) {
-		return optional_idx();
+static optional_ptr<const ClickhouseColumnInfo> ResolveFilterableColumn(const LogicalGet &get,
+                                                                        const ClickhouseScanBindData &bind_data,
+                                                                        const BoundColumnRefExpression &column_ref) {
+	auto &column_ids = get.GetColumnIds();
+	if (column_ref.Binding().column_index >= column_ids.size()) {
+		return nullptr;
 	}
-	auto &get_column_ids = get.GetColumnIds();
-	if (column_ref.Binding().column_index >= get_column_ids.size()) {
-		return optional_idx();
-	}
-	auto column_id = get_column_ids[column_ref.Binding().column_index].GetPrimaryIndex();
-	if (IsVirtualColumn(column_id) || column_id >= bind_data.columns.size()) {
-		return optional_idx();
-	}
-	if (!ClickhouseTypes::SupportsFilterPushdown(bind_data.columns[column_id].type_node)) {
-		return optional_idx();
-	}
-	return optional_idx(column_id);
+	return bind_data.GetFilterableColumn(column_ids[column_ref.Binding().column_index].GetPrimaryIndex());
 }
 
 //! DuckDB's filter combiner (duckdb/src/optimizer/filter_combiner.cpp) never turns a bare `col IS [NOT] NULL`
@@ -362,7 +344,7 @@ static bool ClickhousePushdownExpression(ClientContext &context, const LogicalGe
 			return false;
 		}
 		auto &column_ref = children[0]->Cast<BoundColumnRefExpression>();
-		return ResolvePushdownableColumn(get, bind_data, column_ref).IsValid();
+		return ResolveFilterableColumn(get, bind_data, column_ref) != nullptr;
 	}
 
 	if (BoundComparisonExpression::IsComparison(expr) &&
@@ -387,18 +369,17 @@ static bool ClickhousePushdownExpression(ClientContext &context, const LogicalGe
 		if (constant.GetValue().IsNull() || constant.GetValue().type().id() != LogicalTypeId::VARCHAR) {
 			return false;
 		}
-		auto column_id = ResolvePushdownableColumn(get, bind_data, *column_ref);
+		auto column = ResolveFilterableColumn(get, bind_data, *column_ref);
 		// only ENUM columns get the CAST-to-VARCHAR treatment from the binder; comparing the string form of
 		// any other type (dates, decimals, ...) is not guaranteed to match ClickHouse's own formatting
-		if (!column_id.IsValid() || bind_data.columns[column_id.GetIndex()].type.id() != LogicalTypeId::ENUM) {
+		if (!column || column->type.id() != LogicalTypeId::ENUM) {
 			return false;
 		}
 		// a literal that is not one of the enum's own labels can never equal a converted column value --
 		// pushed as `` `col` = 'label' ``, ClickHouse raises UNKNOWN_ELEMENT_OF_ENUM instead of just not
 		// matching (observed for `!=`; `=` happens to not error, but relying on that would be fragile), so
 		// don't push and let DuckDB compare the (always-false) strings itself
-		auto &column_type = bind_data.columns[column_id.GetIndex()].type;
-		return EnumType::GetPos(column_type, StringValue::Get(constant.GetValue())) >= 0;
+		return EnumType::GetPos(column->type, StringValue::Get(constant.GetValue())) >= 0;
 	}
 
 	return false;
@@ -483,18 +464,10 @@ static unique_ptr<FunctionData> ClickhouseScanBind(ClientContext &context, Table
 	    "SELECT name, type FROM system.columns WHERE database = " + ClickhouseUtils::QuoteLiteral(result->database) +
 	    " AND table = " + ClickhouseUtils::QuoteLiteral(result->table) +
 	    " AND default_kind != 'EPHEMERAL' ORDER BY position";
-	for (auto &block : connection->Query(sql, ClickhouseConnection::ExtensionQuerySettings())) {
-		auto column_names = block[0]->As<clickhouse::ColumnString>();
-		auto column_types = block[1]->As<clickhouse::ColumnString>();
-		for (size_t row = 0; row < block.GetRowCount(); row++) {
-			result->columns.push_back(
-			    ClickhouseColumnInfo::Create(string(column_names->At(row)), string(column_types->At(row))));
-		}
-	}
+	ClickhouseScanFunction::BindColumns(*result, connection->ExtensionQuery(sql), return_types, names);
 	if (result->columns.empty()) {
 		throw BinderException("ClickHouse table \"%s\".\"%s\" not found", result->database, result->table);
 	}
-	ClickhouseScanFunction::SetReturnTypes(*result, return_types, names);
 	return std::move(result);
 }
 
@@ -502,7 +475,8 @@ ClickhouseScanFunction::ClickhouseScanFunction()
     : TableFunction("clickhouse_scan", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
                     ClickhouseScan, ClickhouseScanBind) {
 	SetScanCallbacks(*this);
-	GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) { options.Add("secret", LogicalType::VARCHAR); });
+	GetSignature().WithTypedKwargs("options",
+	                               [](TypedKwargs &options) { options.Add("secret", LogicalType::VARCHAR); });
 }
 
 } // namespace duckdb

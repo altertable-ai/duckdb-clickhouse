@@ -27,10 +27,8 @@ void ClickhouseTableSet::LoadEntries(ClientContext &context) {
 
 	unordered_map<string, idx_t> row_counts;
 	unordered_map<string, string> engines;
-	// an ATTACH's settings= (offset, limit, additional_result_filter, …) would hide tables and columns
-	auto settings = ClickhouseConnection::ExtensionQuerySettings();
 	auto tables_query = "SELECT name, total_rows, engine FROM system.tables WHERE database = " + database;
-	for (auto &block : connection->Query(tables_query, settings)) {
+	for (auto &block : connection->ExtensionQuery(tables_query)) {
 		auto names = block[0]->As<clickhouse::ColumnString>();
 		auto totals = block[1]->As<clickhouse::ColumnNullable>();
 		auto table_engines = block[2]->As<clickhouse::ColumnString>();
@@ -46,7 +44,7 @@ void ClickhouseTableSet::LoadEntries(ClientContext &context) {
 	auto columns_query = "SELECT table, name, type, default_kind FROM system.columns WHERE database = " + database +
 	                     " AND default_kind != 'EPHEMERAL' ORDER BY table, position";
 	vector<ClickhouseTableDefinition> tables;
-	for (auto &block : connection->Query(columns_query, settings)) {
+	for (auto &block : connection->ExtensionQuery(columns_query)) {
 		auto table_names = block[0]->As<clickhouse::ColumnString>();
 		auto column_names = block[1]->As<clickhouse::ColumnString>();
 		auto column_types = block[2]->As<clickhouse::ColumnString>();

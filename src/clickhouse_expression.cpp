@@ -3,11 +3,9 @@
 #include "clickhouse_ddl_types.hpp"
 #include "clickhouse_filter_pushdown.hpp"
 #include "clickhouse_utils.hpp"
-#include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/function/scalar/tablefilter_functions.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/list.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -43,8 +41,6 @@ string ClickhouseExpression::Literal(const Value &value) {
 		return "toFloat32(" + FloatingPointLiteral(value) + ")";
 	case LogicalTypeId::DOUBLE:
 		return FloatingPointLiteral(value);
-	case LogicalTypeId::UUID:
-		return "toUUID(" + ClickhouseUtils::QuoteLiteral(value.ToString()) + ")";
 	case LogicalTypeId::TIMESTAMP:
 	case LogicalTypeId::TIMESTAMP_SEC:
 	case LogicalTypeId::TIMESTAMP_MS:
@@ -79,25 +75,6 @@ static bool IsTimeZoneDependent(const LogicalType &type) {
 static bool IsNullConstant(const Expression &expr) {
 	return expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
 	       expr.Cast<BoundConstantExpression>().GetValue().IsNull();
-}
-
-static string ComparisonOperator(const Expression &expr) {
-	switch (expr.GetExpressionType()) {
-	case ExpressionType::COMPARE_EQUAL:
-		return "=";
-	case ExpressionType::COMPARE_NOTEQUAL:
-		return "!=";
-	case ExpressionType::COMPARE_LESSTHAN:
-		return "<";
-	case ExpressionType::COMPARE_GREATERTHAN:
-		return ">";
-	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-		return "<=";
-	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
-		return ">=";
-	default:
-		ThrowUntranslatable(expr);
-	}
 }
 
 //! A constant LIKE pattern: DuckDB has no default escape character, ClickHouse treats backslash as one
@@ -147,32 +124,6 @@ enum class CastRounding : uint8_t {
 	//! from zero, ClickHouse's CAST truncates; ClickHouse's round() on a Decimal rounds half away from zero
 	HALF_AWAY_FROM_ZERO
 };
-
-static bool IsTimestamp(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::TIMESTAMP_SEC:
-	case LogicalTypeId::TIMESTAMP_MS:
-	case LogicalTypeId::TIMESTAMP:
-	case LogicalTypeId::TIMESTAMP_NS:
-		return true;
-	default:
-		return false;
-	}
-}
-
-//! Decimal digits of a second a (naive) timestamp type holds
-static idx_t TimestampDigits(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::TIMESTAMP_SEC:
-		return 0;
-	case LogicalTypeId::TIMESTAMP_MS:
-		return 3;
-	case LogicalTypeId::TIMESTAMP_NS:
-		return 9;
-	default:
-		return 6;
-	}
-}
 
 [[noreturn]] static void ThrowInexactCast(const LogicalType &source, const LogicalType &target, const string &why) {
 	throw NotImplementedException("cast from %s to %s %s", source.ToString(), target.ToString(), why);
@@ -263,7 +214,7 @@ static CastRounding ClassifyCast(const LogicalType &source, const LogicalType &t
 		}
 		break;
 	case LogicalTypeId::DATE:
-		if (IsTimestamp(source)) {
+		if (ClickhouseUtils::TimestampPrecision(source).IsValid()) {
 			// both floor a timestamp to its day
 			return CastRounding::NONE;
 		}
@@ -271,13 +222,16 @@ static CastRounding ClassifyCast(const LogicalType &source, const LogicalType &t
 	case LogicalTypeId::TIMESTAMP_SEC:
 	case LogicalTypeId::TIMESTAMP_MS:
 	case LogicalTypeId::TIMESTAMP:
-	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_NS: {
+		auto source_precision = ClickhouseUtils::TimestampPrecision(source);
 		if (source_id == LogicalTypeId::DATE ||
-		    (IsTimestamp(source) && TimestampDigits(source) <= TimestampDigits(target))) {
+		    (source_precision.IsValid() &&
+		     source_precision.GetIndex() <= ClickhouseUtils::TimestampPrecision(target).GetIndex())) {
 			return CastRounding::NONE;
 		}
 		// fewer digits: DuckDB rounds (truncates from nanoseconds), ClickHouse truncates toward zero
 		break;
+	}
 	case LogicalTypeId::TIME_NS:
 		if (source_id == LogicalTypeId::TIME) {
 			return CastRounding::NONE;
@@ -512,7 +466,13 @@ static string TranslateComparison(const BoundFunctionExpression &comparison,
 	if (IsNullConstant(left) || IsNullConstant(right)) {
 		ThrowUntranslatable(comparison);
 	}
-	return "(" + ClickhouseExpression::Translate(left, resolve) + " " + ComparisonOperator(comparison) + " " +
+	string op;
+	try {
+		op = ClickhouseFilterPushdown::ComparisonOperator(comparison.GetExpressionType());
+	} catch (NotImplementedException &) {
+		ThrowUntranslatable(comparison);
+	}
+	return "(" + ClickhouseExpression::Translate(left, resolve) + " " + op + " " +
 	       ClickhouseExpression::Translate(right, resolve) + ")";
 }
 
@@ -610,17 +570,11 @@ string ClickhouseExpression::Translate(const Expression &expr, const std::functi
 	}
 }
 
-static bool IsRuntimeHintExpression(const Expression &expr) {
-	return ExpressionFilter::ContainsInternalFunction(expr, TableFilterDynamicFun::Name) ||
-	       ExpressionFilter::ContainsInternalFunction(expr, TableFilterBloomFilterFun::Name) ||
-	       ExpressionFilter::ContainsInternalFunction(expr, TableFilterPrefixRangeFun::Name);
-}
-
 static string TranslateTableFilterExpression(const Expression &expr, const string &column) {
-	if (ExpressionFilter::IsOptionalExpression(expr) || ExpressionFilter::IsRootOptionalExpression(expr)) {
+	if (ExpressionFilter::IsOptionalExpression(expr)) {
 		return string();
 	}
-	if (IsRuntimeHintExpression(expr) && expr.GetExpressionClass() != ExpressionClass::BOUND_CONJUNCTION) {
+	if (ClickhouseFilterPushdown::IsRuntimeHint(expr)) {
 		throw NotImplementedException("runtime filter");
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
@@ -655,30 +609,8 @@ static string TranslateTableFilterExpression(const Expression &expr, const strin
 	});
 }
 
-string ClickhouseExpression::TranslateTableFilter(const TableFilter &filter, const LogicalType &column_type,
-                                                  const string &column) {
-	if (filter.filter_type == TableFilterType::EXPRESSION_FILTER) {
-		if (ExpressionFilter::IsOptionalFilter(filter) || ExpressionFilter::IsRootOptionalFilter(filter)) {
-			return string();
-		}
-		if (ExpressionFilter::GetRootOptionalDynamicFilterData(filter)) {
-			throw NotImplementedException("runtime filter");
-		}
-		return TranslateTableFilterExpression(*ExpressionFilter::GetExpressionFilter(filter, "clickhouse").expr,
-		                                      column);
-	}
-	switch (filter.filter_type) {
-	case TableFilterType::LEGACY_OPTIONAL_FILTER:
-		return string();
-	case TableFilterType::LEGACY_DYNAMIC_FILTER:
-	case TableFilterType::LEGACY_BLOOM_FILTER:
-	case TableFilterType::LEGACY_PREFIX_RANGE_FILTER:
-		throw NotImplementedException("runtime filter %s", EnumUtil::ToString(filter.filter_type));
-	default:
-		break;
-	}
-	auto converted = ExpressionFilter::FromTableFilter(filter, column_type);
-	return TranslateTableFilterExpression(*converted->expr, column);
+string ClickhouseExpression::TranslateTableFilter(const TableFilter &filter, const string &column) {
+	return TranslateTableFilterExpression(*ExpressionFilter::GetExpressionFilter(filter, "clickhouse").expr, column);
 }
 
 } // namespace duckdb

@@ -367,6 +367,26 @@ SET ch_default_table_engine = 'Memory() SETTINGS x = (1)';
 Invalid ch_default_table_engine
 
 statement error
+SET ch_default_table_engine = 'MergeTree;';
+----
+Invalid ch_default_table_engine
+
+statement error
+SET ch_default_table_engine = 'MergeTree)(';
+----
+Invalid ch_default_table_engine
+
+statement error
+SET ch_default_table_engine = 'MergeTree(''a)''';
+----
+Invalid ch_default_table_engine
+
+statement error
+SET ch_default_table_engine = 'MergeTree(''a\\';
+----
+Invalid ch_default_table_engine
+
+statement error
 SET ch_default_table_engine = NULL;
 ----
 ch_default_table_engine cannot be NULL

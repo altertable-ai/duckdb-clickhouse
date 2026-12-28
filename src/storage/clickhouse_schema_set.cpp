@@ -22,9 +22,7 @@ void ClickhouseSchemaSet::LoadEntries(ClientContext &context) {
 	auto &only_schema = ch_catalog.GetAttachOptions().schema;
 	auto &default_database = ch_catalog.GetConfig().database;
 	auto connection = ch_catalog.GetConnectionPool().GetConnection();
-	auto blocks = connection->Query("SELECT name FROM system.databases ORDER BY name",
-	                                ClickhouseConnection::ExtensionQuerySettings());
-	for (auto &block : blocks) {
+	for (auto &block : connection->ExtensionQuery("SELECT name FROM system.databases ORDER BY name")) {
 		auto names = block[0]->As<clickhouse::ColumnString>();
 		for (size_t row = 0; row < block.GetRowCount(); row++) {
 			string name(names->At(row));

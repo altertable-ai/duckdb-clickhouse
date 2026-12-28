@@ -11,7 +11,6 @@ vcpkg_from_github(
     PATCHES
         fix-deps-and-build-type.patch
         werror.patch
-        expose-low-cardinality-columns.patch
         insert-query-settings.patch
 )
 

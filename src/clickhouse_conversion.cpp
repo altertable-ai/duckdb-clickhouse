@@ -133,7 +133,7 @@ static void ConvertStringColumn(const std::shared_ptr<COLUMN> &typed, Vector &re
 			continue;
 		}
 		auto value = typed->At(offset + i);
-		if (!ClickhouseUtils::IsValidUtf8(value.data(), value.size())) {
+		if (!Value::StringIsValid(value.data(), value.size())) {
 			throw InvalidInputException("ClickHouse column \"%s\" contains a value that is not valid UTF-8. Use "
 			                            "clickhouse_query() with hex() or base64Encode() to read it",
 			                            column_name);
@@ -215,7 +215,8 @@ static void ConvertTime(const ch::ColumnRef &column, Vector &result, idx_t offse
 			    column_name);
 		}
 		if (nanoseconds) {
-			FlatVector::GetDataMutable<dtime_ns_t>(result)[i] = dtime_ns_t(ClickhouseUtils::ScaleTicks(ticks, precision, 9));
+			FlatVector::GetDataMutable<dtime_ns_t>(result)[i] =
+			    dtime_ns_t(ClickhouseUtils::ScaleTicks(ticks, precision, 9));
 		} else {
 			FlatVector::GetDataMutable<dtime_t>(result)[i] = dtime_t(ClickhouseUtils::ScaleTicks(ticks, precision, 6));
 		}

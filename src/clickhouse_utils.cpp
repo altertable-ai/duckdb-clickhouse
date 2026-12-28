@@ -1,7 +1,8 @@
 #include "clickhouse_utils.hpp"
 
-#include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
 
 namespace duckdb {
 
@@ -31,50 +32,6 @@ string ClickhouseUtils::QuoteLiteral(const string &literal) {
 	return QuoteWith(literal, '\'');
 }
 
-bool ClickhouseUtils::IsValidUtf8(const char *data, idx_t size) {
-	auto bytes = reinterpret_cast<const uint8_t *>(data);
-	idx_t i = 0;
-	while (i < size) {
-		auto c = bytes[i];
-		if (c < 0x80) {
-			i++;
-			continue;
-		}
-		idx_t length;
-		uint32_t code_point;
-		if ((c & 0xE0) == 0xC0) {
-			length = 2;
-			code_point = c & 0x1F;
-		} else if ((c & 0xF0) == 0xE0) {
-			length = 3;
-			code_point = c & 0x0F;
-		} else if ((c & 0xF8) == 0xF0) {
-			length = 4;
-			code_point = c & 0x07;
-		} else {
-			return false;
-		}
-		if (i + length > size) {
-			return false;
-		}
-		for (idx_t k = 1; k < length; k++) {
-			auto continuation = bytes[i + k];
-			if ((continuation & 0xC0) != 0x80) {
-				return false;
-			}
-			code_point = (code_point << 6) | (continuation & 0x3F);
-		}
-		// reject overlong encodings, UTF-16 surrogates and code points beyond U+10FFFF
-		if ((length == 2 && code_point < 0x80) || (length == 3 && code_point < 0x800) ||
-		    (length == 4 && code_point < 0x10000) || code_point > 0x10FFFF ||
-		    (code_point >= 0xD800 && code_point <= 0xDFFF)) {
-			return false;
-		}
-		i += length;
-	}
-	return true;
-}
-
 string ClickhouseUtils::StripTrailingSemicolons(string sql) {
 	StringUtil::RTrim(sql);
 	while (!sql.empty() && sql.back() == ';') {
@@ -84,9 +41,31 @@ string ClickhouseUtils::StripTrailingSemicolons(string sql) {
 	return sql;
 }
 
-void ClickhouseUtils::ThrowReadOnly(const string &database_name) {
-	throw PermissionException("Cannot write to ClickHouse database \"%s\": it is attached in read-only mode",
-	                          database_name);
+Value ClickhouseUtils::GetSetting(ClientContext &context, const Identifier &name) {
+	Value value;
+	context.TryGetCurrentSetting(name, value);
+	if (value.IsNull()) {
+		ExtensionOption option;
+		DBConfig::GetConfig(context).TryGetExtensionOption(name, option);
+		value = option.default_value;
+	}
+	return value;
+}
+
+optional_idx ClickhouseUtils::TimestampPrecision(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::TIMESTAMP_SEC:
+		return 0;
+	case LogicalTypeId::TIMESTAMP_MS:
+		return 3;
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		return 6;
+	case LogicalTypeId::TIMESTAMP_NS:
+		return 9;
+	default:
+		return optional_idx();
+	}
 }
 
 int64_t ClickhouseUtils::PowerOfTen(idx_t exponent) {

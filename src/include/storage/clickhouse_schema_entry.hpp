@@ -4,6 +4,7 @@
 #include "storage/clickhouse_table_set.hpp"
 
 namespace duckdb {
+class ClickhouseTableEntry;
 
 class ClickhouseSchemaEntry : public SchemaCatalogEntry {
 public:
@@ -30,6 +31,10 @@ public:
 	optional_ptr<CatalogEntry> LookupEntry(CatalogTransaction transaction, const EntryLookupInfo &lookup_info) override;
 
 private:
+	//! The table (or view) `table_name`; null, or CatalogException, by `if_not_found` when there is none
+	optional_ptr<ClickhouseTableEntry> GetTable(ClientContext &context, const Identifier &table_name,
+	                                            OnEntryNotFound if_not_found);
+
 	ClickhouseTableSet tables;
 };
 

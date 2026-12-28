@@ -22,7 +22,6 @@
 #include <clickhouse/columns/decimal.h>
 #include <clickhouse/columns/enum.h>
 #include <clickhouse/columns/factory.h>
-#include <clickhouse/columns/lowcardinality.h>
 #include <clickhouse/columns/map.h>
 #include <clickhouse/columns/nullable.h>
 #include <clickhouse/columns/numeric.h>
@@ -133,7 +132,7 @@ string ClickhouseWriter::ServerConversion(const ClickhouseTypeNode &node, const 
 //===--------------------------------------------------------------------===//
 //! Not InternalException: a mismatch here almost always means the cached column type is stale (another connection
 //! changed it since it was cached), and InternalException would invalidate the whole DuckDB instance for every
-//! later query in DuckDB v1.5.4
+//! later query
 [[noreturn]] static void ThrowMismatch(const Vector &source, const ch::ColumnRef &target, const string &column_name) {
 	throw InvalidInputException(
 	    "Cannot write DuckDB %s values into ClickHouse column \"%s\" of type %s: the table changed since its "
@@ -323,12 +322,10 @@ static void AppendDate(const AppendInput &input, const ch::ColumnRef &target) {
 		return;
 	}
 	if (auto typed = target->As<ch::ColumnDate32>()) {
-		static const auto MIN_DATE = Date::FromDate(1900, 1, 1);
-		static const auto MAX_DATE = Date::FromDate(2299, 12, 31);
 		ForEachValue<date_t>(
 		    input, target,
 		    [&](date_t value) {
-			    if (value < MIN_DATE || value > MAX_DATE) {
+			    if (!ClickhouseTypes::IsInDate32Range(value)) {
 				    ThrowOutOfRange(Date::ToString(value), target, input.column_name);
 			    }
 			    typed->AppendRaw(value.days);
@@ -337,27 +334,6 @@ static void AppendDate(const AppendInput &input, const ch::ColumnRef &target) {
 		return;
 	}
 	ThrowMismatch(input.source, target, input.column_name);
-}
-
-//! Decimal digits of a second in a DuckDB timestamp type's int64 ticks; false for non-timestamp types
-static bool TimestampPrecision(LogicalTypeId id, idx_t &precision) {
-	switch (id) {
-	case LogicalTypeId::TIMESTAMP_SEC:
-		precision = 0;
-		return true;
-	case LogicalTypeId::TIMESTAMP_MS:
-		precision = 3;
-		return true;
-	case LogicalTypeId::TIMESTAMP:
-	case LogicalTypeId::TIMESTAMP_TZ:
-		precision = 6;
-		return true;
-	case LogicalTypeId::TIMESTAMP_NS:
-		precision = 9;
-		return true;
-	default:
-		return false;
-	}
 }
 
 //! `ticks` at `from` digits rescaled to `to` digits (floored); false when that overflows int64
@@ -380,10 +356,11 @@ static string TimestampText(int64_t ticks, idx_t precision) {
 }
 
 static void AppendTimestamp(const AppendInput &input, const ch::ColumnRef &target) {
-	idx_t source_precision;
-	if (!TimestampPrecision(input.source.GetType().id(), source_precision)) {
+	auto precision = ClickhouseUtils::TimestampPrecision(input.source.GetType());
+	if (!precision.IsValid()) {
 		ThrowMismatch(input.source, target, input.column_name);
 	}
+	auto source_precision = precision.GetIndex();
 	if (auto typed = target->As<ch::ColumnDateTime>()) {
 		// seconds since the epoch as UInt32: 1970-01-01 00:00:00 to 2106-02-07 06:28:15
 		ForEachValue<int64_t>(
@@ -399,9 +376,9 @@ static void AppendTimestamp(const AppendInput &input, const ch::ColumnRef &targe
 		return;
 	}
 	if (auto typed = target->As<ch::ColumnDateTime64>()) {
-		static const auto MIN_MICROS = Timestamp::FromDatetime(Date::FromDate(1900, 1, 1), dtime_t(0)).value;
+		static const auto MIN_MICROS = Timestamp::FromDatetime(ClickhouseTypes::MinDate32(), dtime_t(0)).value;
 		static const auto MAX_MICROS =
-		    Timestamp::FromDatetime(Date::FromDate(2299, 12, 31), Time::FromTime(23, 59, 59, 999999)).value;
+		    Timestamp::FromDatetime(ClickhouseTypes::MaxDate32(), Time::FromTime(23, 59, 59, 999999)).value;
 		auto target_precision = typed->GetPrecision();
 		ForEachValue<int64_t>(
 		    input, target,
@@ -622,26 +599,10 @@ static void AppendNullable(const AppendInput &input, const ch::ColumnRef &target
 	AppendRows(values, nullable->Nested());
 }
 
-static void AppendLowCardinality(const AppendInput &input, const ch::ColumnRef &target) {
-	// only reached if the server sends LowCardinality in an INSERT header despite
-	// low_cardinality_allow_in_native_format=0: fill a plain column, then dictionary-encode it
-	auto low_cardinality_type = target->Type()->As<ch::LowCardinalityType>();
-	auto values = ch::CreateColumnByType(low_cardinality_type->GetNestedType()->GetName());
-	AppendRows(input, values);
-	if (auto nullable_values = values->As<ch::ColumnNullable>()) {
-		target->Append(std::make_shared<ch::ColumnLowCardinality>(nullable_values));
-	} else {
-		target->Append(std::make_shared<ch::ColumnLowCardinality>(values));
-	}
-}
-
 static void AppendRows(const AppendInput &input, const ch::ColumnRef &target) {
 	switch (target->Type()->GetCode()) {
 	case ch::Type::Nullable:
 		AppendNullable(input, target);
-		break;
-	case ch::Type::LowCardinality:
-		AppendLowCardinality(input, target);
 		break;
 	case ch::Type::Bool:
 		AppendBool(input, target);

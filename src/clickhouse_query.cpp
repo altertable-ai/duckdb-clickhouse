@@ -71,24 +71,19 @@ static unique_ptr<FunctionData> ClickhouseQueryBind(ClientContext &context, Tabl
 	// DESCRIBE gives the result columns without running the query; the newlines keep a trailing line
 	// comment in the query from commenting out the closing paren
 	auto connection = result->pool->GetConnection();
-	unordered_set<string> seen_names;
-	for (auto &block : connection->Query("DESCRIBE TABLE (\n" + result->query + "\n)")) {
-		auto column_names = block[0]->As<clickhouse::ColumnString>();
-		auto column_types = block[1]->As<clickhouse::ColumnString>();
-		for (size_t row = 0; row < block.GetRowCount(); row++) {
-			string name(column_names->At(row));
-			if (!seen_names.insert(name).second) {
-				throw BinderException("clickhouse_query: the query returns more than one column named \"%s\"; give "
-				                      "its columns unique aliases",
-				                      name);
-			}
-			result->columns.push_back(ClickhouseColumnInfo::Create(name, string(column_types->At(row))));
-		}
-	}
+	ClickhouseScanFunction::BindColumns(*result, connection->Query("DESCRIBE TABLE (\n" + result->query + "\n)"),
+	                                    return_types, names);
 	if (result->columns.empty()) {
 		throw BinderException("clickhouse_query: the query does not return any columns");
 	}
-	ClickhouseScanFunction::SetReturnTypes(*result, return_types, names);
+	unordered_set<string> seen_names;
+	for (auto &column : result->columns) {
+		if (!seen_names.insert(column.name).second) {
+			throw BinderException("clickhouse_query: the query returns more than one column named \"%s\"; give "
+			                      "its columns unique aliases",
+			                      column.name);
+		}
+	}
 	return std::move(result);
 }
 

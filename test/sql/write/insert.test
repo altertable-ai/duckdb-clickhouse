@@ -392,6 +392,10 @@ SET ch_insert_block_size = 0;
 ----
 ch_insert_block_size must be greater than 0
 
+# NULL means the default
+statement ok
+SET ch_insert_block_size = NULL;
+
 statement ok
 SET ch_insert_block_size = 1000;
 

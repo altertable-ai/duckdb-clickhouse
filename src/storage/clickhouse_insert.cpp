@@ -9,7 +9,6 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
-#include "duckdb/planner/operator/logical_insert.hpp"
 #include "storage/clickhouse_catalog.hpp"
 #include "storage/clickhouse_connection_pool.hpp"
 #include "storage/clickhouse_ddl.hpp"
@@ -34,20 +33,15 @@ ClickhouseInsert::ClickhouseInsert(PhysicalPlan &physical_plan, LogicalOperator 
 }
 
 vector<ClickhouseInsertColumn>
-ClickhouseInsert::GetInsertColumns(ClickhouseTableEntry &table,
-                                   const physical_index_vector_t<idx_t> &column_index_map) {
-	// column_index_map is indexed by DuckDB column, which lines up with clickhouse_columns only without a collision
+ClickhouseInsert::GetInsertColumns(ClickhouseTableEntry &table, const vector<unique_ptr<Expression>> &bound_defaults) {
+	// bound_defaults is indexed by DuckDB column, which lines up with clickhouse_columns only without a collision
 	table.ThrowIfColumnsCollide();
 	auto &clickhouse_columns = table.GetClickhouseColumns();
 	vector<ClickhouseInsertColumn> result;
 	for (idx_t i = 0; i < clickhouse_columns.size(); i++) {
-		auto source_index = i;
-		if (!column_index_map.empty()) {
-			source_index = column_index_map[PhysicalIndex(i)];
-			if (source_index == DConstants::INVALID_INDEX) {
-				// not listed: ClickHouse fills in its DEFAULT
-				continue;
-			}
+		if (i < bound_defaults.size() && !bound_defaults[i]) {
+			// DuckDB moved the default of the unlisted column into the projection below the insert
+			continue;
 		}
 		auto &column = clickhouse_columns[i];
 		if (column.default_kind == "MATERIALIZED" || column.default_kind == "ALIAS") {
@@ -65,33 +59,13 @@ ClickhouseInsert::GetInsertColumns(ClickhouseTableEntry &table,
 			                              "with clickhouse_execute() instead",
 			                              column.name, column.clickhouse_type);
 		}
-		result.push_back(ClickhouseInsertColumn {column, source_index});
+		result.push_back(ClickhouseInsertColumn {column, i});
 	}
 	if (result.empty()) {
 		throw NotImplementedException("INSERT into ClickHouse table \"%s\" must write at least one column",
 		                              table.name.GetIdentifierName());
 	}
 	return result;
-}
-
-vector<ClickhouseInsertColumn> ClickhouseInsert::GetInsertColumns(ClickhouseTableEntry &table, const LogicalInsert &op) {
-	if (!op.column_index_map.empty()) {
-		return GetInsertColumns(table, op.column_index_map);
-	}
-	// ResolveInputProjection expands the child to every physical column and moves bound_defaults of
-	// omitted columns into that projection (leaving a nullptr). Listed columns keep their default.
-	physical_index_vector_t<idx_t> column_index_map;
-	idx_t source_index = 0;
-	for (auto &col : table.GetColumns().Physical()) {
-		auto storage_idx = col.StorageOid();
-		if (storage_idx < op.bound_defaults.size() && !op.bound_defaults[storage_idx]) {
-			column_index_map.push_back(DConstants::INVALID_INDEX);
-		} else {
-			column_index_map.push_back(source_index);
-		}
-		source_index++;
-	}
-	return GetInsertColumns(table, column_index_map);
 }
 
 string ClickhouseInsert::BuildInsertQuery(ClickhouseTableEntry &table, const vector<ClickhouseInsertColumn> &columns) {
@@ -131,17 +105,6 @@ string ClickhouseInsert::BuildInsertQuery(ClickhouseTableEntry &table, const vec
 //===--------------------------------------------------------------------===//
 class ClickhouseInsertGlobalState : public GlobalSinkState {
 public:
-	~ClickhouseInsertGlobalState() override {
-		// Finalize() did not run -- an error here, in a conversion, or upstream: abandon the INSERT so the connection
-		// is closed instead of being reused mid-insert. ClickHouse may already have committed the blocks sent so far.
-		// Without a connection the INSERT was never started (no rows yet, or StartInsert() failed before taking one)
-		// and there is nothing to abandon
-		if (connection && connection->IsInserting()) {
-			connection->AbortInsert();
-			connection.Invalidate();
-		}
-	}
-
 	//! Sends the pending rows as one block
 	void Flush() {
 		if (pending_rows == 0) {
@@ -156,14 +119,16 @@ public:
 		connection->SendInsertBlock(block);
 	}
 
-	//! Taken by the first Sink() (ClickhouseInsert::StartInsert()), returned to the pool by Finalize()
+	//! Taken by the first Sink() (ClickhouseInsert::StartInsert()), returned to the pool by Finalize(). When Finalize()
+	//! does not run (an error here, in a conversion, or upstream) it goes back in the middle of the INSERT, and the
+	//! pool closes it (see ClickhouseConnection::BeginInsert()). ClickHouse may already have committed the blocks sent
 	ClickhousePoolConnection connection;
 	//! What BeginInsert() returned: the names and types of the values to send, in order
 	clickhouse::Block header;
 	//! The rows of the next block, one column per header column
 	vector<clickhouse::ColumnRef> pending;
 	idx_t pending_rows = 0;
-	idx_t block_size = 65536;
+	idx_t block_size = 0;
 	idx_t insert_count = 0;
 	//! The target: copied from the operator for INSERT, resolved after creating the table for CTAS
 	vector<ClickhouseInsertColumn> columns;
@@ -221,36 +186,22 @@ static void PrepareTarget(const ClickhouseInsert &op, ClientContext &context, Cl
 		                            op.database_name, info.GetTableName().GetIdentifierName());
 	}
 	// every column, in query order: the CTAS input chunk has one column per created column
-	gstate.columns = ClickhouseInsert::GetInsertColumns(table, physical_index_vector_t<idx_t>());
+	gstate.columns = ClickhouseInsert::GetInsertColumns(table, {});
 	gstate.insert_sql = ClickhouseInsert::BuildInsertQuery(table, gstate.columns);
 }
 
 unique_ptr<GlobalSinkState> ClickhouseInsert::GetGlobalSinkState(ClientContext &context) const {
 	// nothing is sent to ClickHouse yet: see StartInsert()
 	auto result = make_uniq<ClickhouseInsertGlobalState>();
-	Value block_size;
-	if (context.TryGetCurrentSetting("ch_insert_block_size", block_size) && !block_size.IsNull()) {
-		result->block_size = UBigIntValue::Get(block_size);
-	}
+	result->block_size = ClickhouseUtils::GetSetting(context, "ch_insert_block_size").GetValue<uint64_t>();
 	return std::move(result);
 }
 
 void ClickhouseInsert::StartInsert(ClientContext &context, ClickhouseInsertGlobalState &gstate) const {
-	D_ASSERT(!gstate.connection);
-	PrepareTarget(*this, context, gstate);
-	// belt-and-suspenders against a target that (despite PrepareTarget's own checks) does not match this
-	// operator's single child: every gstate.columns[i].source_index must be a valid index into its output chunk,
-	// checked here rather than trusted, so a mismatch throws instead of reading past the end of the chunk
-	D_ASSERT(!children.empty());
+	D_ASSERT(!gstate.connection && gstate.target_ready);
+	// checked rather than trusted, so that a target that does not match the input throws instead of reading past the
+	// end of its chunks
 	auto input_column_count = children[0].get().GetTypes().size();
-	// DuckDB 2.0's child projection has every physical column (defaults included); we only send the
-	// listed ones, so the target can be narrower than the input
-	if (gstate.columns.size() > input_column_count) {
-		throw InvalidInputException(
-		    "ClickHouse INSERT target for table \"%s\" has %d columns, but the input has %d: run CALL "
-		    "clickhouse_clear_cache() and retry",
-		    table_name, static_cast<uint64_t>(gstate.columns.size()), static_cast<uint64_t>(input_column_count));
-	}
 	for (auto &column : gstate.columns) {
 		if (column.source_index >= input_column_count) {
 			throw InvalidInputException("ClickHouse INSERT target for table \"%s\" references a column the input "
@@ -270,7 +221,7 @@ void ClickhouseInsert::StartInsert(ClientContext &context, ClickhouseInsertGloba
 	if (gstate.header.GetColumnCount() != gstate.columns.size()) {
 		// not InternalException: this means the cached column list is stale (another connection changed the
 		// table since it was cached), and InternalException would invalidate the whole DuckDB instance for
-		// every later query in DuckDB v1.5.4
+		// every later query
 		throw InvalidInputException(
 		    "ClickHouse INSERT header for table \"%s\" has %d columns, expected %d: the table changed since its "
 		    "metadata was cached; run CALL clickhouse_clear_cache() and retry",
@@ -290,9 +241,7 @@ SinkResultType ClickhouseInsert::Sink(ExecutionContext &context, DataChunk &chun
 	if (chunk.size() == 0) {
 		return SinkResultType::NEED_MORE_INPUT;
 	}
-	if (!gstate.target_ready) {
-		PrepareTarget(*this, context.client, gstate);
-	}
+	PrepareTarget(*this, context.client, gstate);
 	if (gstate.skip) {
 		return SinkResultType::FINISHED;
 	}

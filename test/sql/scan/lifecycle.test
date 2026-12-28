@@ -94,3 +94,37 @@ query II
 SELECT count(*), sum(n) FROM ch.test_db.big;
 ----
 10000000	49999995000000
+
+# --- a prepared clickhouse_clear_cache() clears the cache on every execution, not only the first. The table is
+# created through another alias, so only clearing the cache makes it visible in ch
+
+statement ok
+ATTACH 'host=${CLICKHOUSE_TEST_HOST} port=${CLICKHOUSE_TEST_PORT} user=${CLICKHOUSE_TEST_USER} password=${CLICKHOUSE_TEST_PASSWORD} database=test_db' AS ch_alias (TYPE clickhouse);
+
+statement ok
+CALL clickhouse_execute('ch_alias', 'DROP DATABASE IF EXISTS w_clear');
+
+statement ok
+PREPARE clear AS SELECT * FROM clickhouse_clear_cache();
+
+statement ok
+EXECUTE clear;
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'ch' AND schema_name = 'w_clear';
+----
+0
+
+statement ok
+CALL clickhouse_execute('ch_alias', 'CREATE DATABASE w_clear');
+
+statement ok
+EXECUTE clear;
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'ch' AND schema_name = 'w_clear';
+----
+1
+
+statement ok
+CALL clickhouse_execute('ch_alias', 'DROP DATABASE w_clear');

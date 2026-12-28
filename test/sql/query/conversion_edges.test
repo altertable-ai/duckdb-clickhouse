@@ -1,9 +1,9 @@
 # name: test/sql/query/conversion_edges.test
-# description: conversion edge cases deferred from Task 6 -- exercised via clickhouse_query() since they need
+# description: conversion edge cases that need generated values rather than fixture tables
 # group: [query]
 
-#              generated values rather than fixture tables: negative sub-second DateTime64 flooring, duplicate
-#              Map keys, and Nullable/Array/Map conversion across a chunk boundary (>= STANDARD_VECTOR_SIZE rows)
+# negative sub-second DateTime64 flooring, duplicate Map keys, and Nullable/Array/Map conversion across a chunk
+# boundary (>= STANDARD_VECTOR_SIZE rows), read through clickhouse_query()
 
 require clickhouse_scanner
 

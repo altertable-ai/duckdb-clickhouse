@@ -3,6 +3,7 @@
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/types.hpp"
+#include "duckdb/common/types/date.hpp"
 
 namespace duckdb {
 
@@ -65,6 +66,11 @@ public:
 	static optional_idx DateTimePrecision(const ClickhouseTypeNode &node);
 	//! Scale of a Decimal, Decimal32/64/128/256 type (not unwrapped); invalid for any other type
 	static optional_idx DecimalScale(const ClickhouseTypeNode &node);
+	//! The range of Date32 (and, by day, of DateTime64): 1900-01-01 to 2299-12-31, the widest of ClickHouse's date
+	//! types. toDate32() clamps a date outside it instead of failing
+	static date_t MinDate32();
+	static date_t MaxDate32();
+	static bool IsInDate32Range(date_t date);
 };
 
 //! A column of a ClickHouse table or query result

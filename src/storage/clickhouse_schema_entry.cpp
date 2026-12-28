@@ -3,7 +3,6 @@
 #include "clickhouse_utils.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
-#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
@@ -42,11 +41,9 @@ optional_ptr<CatalogEntry> ClickhouseSchemaEntry::CreateTable(CatalogTransaction
 			                       base.GetTableName().GetIdentifierName(), name.GetIdentifierName());
 		}
 	}
-	auto &ch_catalog = catalog.Cast<ClickhouseCatalog>();
-	// ClickhouseDdl clears the catalog cache, which retires this schema entry; retirement keeps it alive until this
-	// transaction ends (see ClickhouseTransactionManager), and keep_alive does too (belt-and-braces)
-	auto keep_alive = ch_catalog.GetSchemaEntryOwner(name);
-	return &ClickhouseDdl::CreateTable(context, ch_catalog, name.GetIdentifierName(), base);
+	// ClickhouseDdl clears the catalog cache, which retires this schema entry: it stays alive until this transaction
+	// ends (see ClickhouseTransactionManager). The same goes for Alter() and DropEntry()
+	return &ClickhouseDdl::CreateTable(context, catalog.Cast<ClickhouseCatalog>(), name.GetIdentifierName(), base);
 }
 optional_ptr<CatalogEntry> ClickhouseSchemaEntry::CreateFunction(CatalogTransaction, CreateFunctionInfo &) {
 	ThrowNotSupported("Functions and macros");
@@ -78,6 +75,18 @@ optional_ptr<CatalogEntry> ClickhouseSchemaEntry::CreateCollation(CatalogTransac
 optional_ptr<CatalogEntry> ClickhouseSchemaEntry::CreateType(CatalogTransaction, CreateTypeInfo &) {
 	ThrowNotSupported("Types");
 }
+optional_ptr<ClickhouseTableEntry> ClickhouseSchemaEntry::GetTable(ClientContext &context, const Identifier &table_name,
+                                                                   OnEntryNotFound if_not_found) {
+	auto entry = tables.GetEntry(context, table_name);
+	if (entry) {
+		return &entry->Cast<ClickhouseTableEntry>();
+	}
+	if (if_not_found == OnEntryNotFound::RETURN_NULL) {
+		return nullptr;
+	}
+	throw CatalogException("Table with name %s does not exist!", table_name.GetIdentifierName());
+}
+
 void ClickhouseSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info) {
 	if (info.type != AlterType::ALTER_TABLE) {
 		throw NotImplementedException("This ALTER statement is not supported for ClickHouse databases; run it with "
@@ -85,15 +94,11 @@ void ClickhouseSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &inf
 	}
 	auto &context = transaction.GetContext();
 	auto &alter = info.Cast<AlterTableInfo>();
-	auto &table_name = alter.GetQualifiedName().Name();
-	auto entry = tables.GetEntry(context, table_name);
+	auto entry = GetTable(context, alter.GetQualifiedName().Name(), alter.if_not_found);
 	if (!entry) {
-		if (alter.if_not_found == OnEntryNotFound::RETURN_NULL) {
-			return;
-		}
-		throw CatalogException("Table with name %s does not exist!", table_name.GetIdentifierName());
+		return;
 	}
-	auto &table = entry->Cast<ClickhouseTableEntry>();
+	auto &table = *entry;
 	if (table.IsViewLike()) {
 		throw NotImplementedException(
 		    "\"%s\" is a ClickHouse %s (engine %s), which ALTER TABLE cannot modify; alter it with "
@@ -103,15 +108,12 @@ void ClickhouseSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &inf
 	auto &ch_catalog = catalog.Cast<ClickhouseCatalog>();
 	// the ALTER COLUMN checks read the server before anything is written: refuse a READ_ONLY attach first
 	ch_catalog.ThrowIfReadOnly();
-	// SET/DROP DEFAULT can run a mutation (and clear the cache) while the statement is built
-	auto keep_alive = ch_catalog.GetSchemaEntryOwner(name);
-	// built before Execute() clears the cache and retires `entry`
 	auto statement = ClickhouseDdl::AlterTable(context, ch_catalog, name.GetIdentifierName(), table, alter);
 	if (statement.sql.empty()) {
 		// nothing to change (see ClickhouseDdl::AlterTable)
 		return;
 	}
-	vector<std::pair<string, string>> settings;
+	ClickhouseQuerySettings settings;
 	if (statement.mutation) {
 		settings.push_back(ClickhouseDml::MutationsSyncSetting(context));
 	}
@@ -124,31 +126,23 @@ void ClickhouseSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 		throw NotImplementedException("DROP %s is not supported for ClickHouse databases",
 		                              CatalogTypeToString(info.type));
 	}
-	auto &table_name = info.GetQualifiedName().Name();
-	auto entry = tables.GetEntry(context, table_name);
+	auto entry = GetTable(context, info.GetQualifiedName().Name(), info.if_not_found);
 	if (!entry) {
-		if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
-			return;
-		}
-		throw CatalogException("Table with name %s does not exist!", table_name.GetIdentifierName());
+		return;
 	}
-	auto &table = entry->Cast<ClickhouseTableEntry>();
+	auto &table = *entry;
 	if (table.IsViewLike()) {
 		auto kind = table.ViewLikeKind();
 		auto drop_keyword = table.GetEngine() == "Dictionary" ? "DICTIONARY" : "VIEW";
 		throw NotImplementedException(
 		    "\"%s\" is a ClickHouse %s (engine %s), which DROP TABLE does not drop; drop it with "
 		    "clickhouse_execute('%s', 'DROP %s %s') instead",
-		    table.name.GetIdentifierName(), kind, table.GetEngine(), catalog.GetName().GetIdentifierName(), drop_keyword,
-		    ClickhouseUtils::QualifiedName(name, table.name));
+		    table.name.GetIdentifierName(), kind, table.GetEngine(), catalog.GetName().GetIdentifierName(),
+		    drop_keyword, ClickhouseUtils::QualifiedName(name, table.name));
 	}
 	auto sql = "DROP TABLE " + string(info.if_not_found == OnEntryNotFound::RETURN_NULL ? "IF EXISTS " : "") +
 	           ClickhouseUtils::QualifiedName(name, table.name);
-	auto &ch_catalog = catalog.Cast<ClickhouseCatalog>();
-	// belt-and-braces: retirement already keeps `this` alive until this transaction ends
-	auto keep_alive = ch_catalog.GetSchemaEntryOwner(name);
-	// the cache clear inside Execute() retires `table`: not used after this point
-	ClickhouseDdl::Execute(context, ch_catalog, sql);
+	ClickhouseDdl::Execute(context, catalog.Cast<ClickhouseCatalog>(), sql);
 }
 
 void ClickhouseSchemaEntry::Scan(ClientContext &context, CatalogType type,
@@ -168,7 +162,7 @@ optional_ptr<CatalogEntry> ClickhouseSchemaEntry::LookupEntry(CatalogTransaction
 	if (lookup_info.GetCatalogType() != CatalogType::TABLE_ENTRY) {
 		return nullptr;
 	}
-	return tables.GetEntry(transaction.GetContext(), lookup_info.GetEntryName());
+	return tables.GetEntry(transaction.GetContext(), Identifier(lookup_info.GetEntryName()));
 }
 
 } // namespace duckdb

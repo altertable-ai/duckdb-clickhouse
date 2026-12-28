@@ -1,5 +1,6 @@
 #include "clickhouse_execute.hpp"
 
+#include "clickhouse_run_once.hpp"
 #include "clickhouse_utils.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
@@ -13,19 +14,12 @@ struct ClickhouseExecuteBindData : public TableFunctionData {
 	string sql;
 
 	unique_ptr<FunctionData> Copy() const override {
-		auto result = make_uniq<ClickhouseExecuteBindData>();
-		result->database_name = database_name;
-		result->sql = sql;
-		return std::move(result);
+		return make_uniq<ClickhouseExecuteBindData>(*this);
 	}
 	bool Equals(const FunctionData &other_p) const override {
 		auto &other = other_p.Cast<ClickhouseExecuteBindData>();
 		return database_name == other.database_name && sql == other.sql;
 	}
-};
-
-struct ClickhouseExecuteGlobalState : public GlobalTableFunctionState {
-	bool finished = false;
 };
 
 //! The writable ClickHouse catalog attached as `database_name`
@@ -53,30 +47,13 @@ static unique_ptr<FunctionData> ClickhouseExecuteBind(ClientContext &context, Ta
 	return std::move(result);
 }
 
-static unique_ptr<GlobalTableFunctionState> ClickhouseExecuteInitGlobal(ClientContext &context,
-                                                                        TableFunctionInitInput &input) {
-	return make_uniq<ClickhouseExecuteGlobalState>();
-}
-
 static void ClickhouseExecuteExecute(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
-	auto &state = data.global_state->Cast<ClickhouseExecuteGlobalState>();
-	if (state.finished) {
+	if (!ClickhouseRunOnceState::IsFirstCall(data)) {
 		return;
 	}
-	state.finished = true;
 	auto &bind_data = data.bind_data->Cast<ClickhouseExecuteBindData>();
 	auto &catalog = GetWritableCatalog(context, bind_data.database_name);
-	bool returned_no_rows;
-	try {
-		auto connection = catalog.StartWrite(context);
-		returned_no_rows = connection->Execute(bind_data.sql);
-	} catch (...) {
-		// a failed statement can still have changed something (e.g. a multi-part ALTER)
-		catalog.ClearCache();
-		throw;
-	}
-	catalog.ClearCache();
-	if (!returned_no_rows) {
+	if (!catalog.ExecuteAndClearCache(context, bind_data.sql)) {
 		throw InvalidInputException("clickhouse_execute: the statement returned rows, which clickhouse_execute cannot "
 		                            "return (the statement was still run); use clickhouse_query() to read query "
 		                            "results");
@@ -87,7 +64,7 @@ static void ClickhouseExecuteExecute(ClientContext &context, TableFunctionInput 
 
 ClickhouseExecuteFunction::ClickhouseExecuteFunction()
     : TableFunction("clickhouse_execute", {LogicalType::VARCHAR, LogicalType::VARCHAR}, ClickhouseExecuteExecute,
-                    ClickhouseExecuteBind, ClickhouseExecuteInitGlobal) {
+                    ClickhouseExecuteBind, ClickhouseRunOnceState::Init) {
 }
 
 } // namespace duckdb

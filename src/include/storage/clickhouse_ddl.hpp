@@ -1,5 +1,6 @@
 #pragma once
 
+#include "clickhouse_connection.hpp"
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/identifier.hpp"
 #include "duckdb/common/optional_ptr.hpp"
@@ -26,7 +27,7 @@ class ClickhouseDdl {
 public:
 	//! CREATE [OR REPLACE] TABLE [IF NOT EXISTS] `database`.`table` (…) ENGINE = <ch_default_table_engine>
 	//! [ORDER BY (<primary key>) | ORDER BY tuple()]. Throws NotImplementedException for what ClickHouse tables
-	//! cannot express (see the Global Constraints of the Phase 2 plan)
+	//! cannot express
 	static string CreateTableSql(ClientContext &context, const string &database, CreateTableInfo &info);
 	//! `name` <type> [DEFAULT <constant>]
 	static string ColumnSql(ClientContext &context, const ColumnDefinition &column, bool nullable);
@@ -37,13 +38,10 @@ public:
 	//! Throws InvalidInputException unless `engine` is an identifier optionally followed by one (…) group ending
 	//! the string
 	static void ValidateEngine(const string &engine);
-	//! Runs a DDL statement through catalog.StartWrite() (READ_ONLY check, marks the transaction written) with
-	//! enable_time_time64_type=1, then clears the catalog's cache -- also when the statement failed. The cleared
-	//! entries are retired and stay valid until the current transaction ends (see ClickhouseTransactionManager);
-	//! methods of a cached schema entry also hold catalog.GetSchemaEntryOwner(<their name>) across the call
-	//! (belt-and-braces)
+	//! ClickhouseCatalog::ExecuteAndClearCache() with enable_time_time64_type=1. The cleared entries are retired and
+	//! stay valid until the current transaction ends (see ClickhouseTransactionManager)
 	static void Execute(ClientContext &context, ClickhouseCatalog &catalog, const string &sql,
-	                    const vector<std::pair<string, string>> &settings = {});
+	                    const ClickhouseQuerySettings &settings = {});
 	//! The (freshly loaded) table entry, or null
 	static optional_ptr<ClickhouseTableEntry> LookupTable(ClientContext &context, ClickhouseCatalog &catalog,
 	                                                      const string &database, const string &table);

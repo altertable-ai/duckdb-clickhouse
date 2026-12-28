@@ -1,5 +1,5 @@
 # name: test/sql/write/unsupported.test
-# description: on a writable attach, statements that are not implemented yet fail clearly and change nothing
+# description: on a writable attach, unsupported statements fail clearly and change nothing
 # group: [write]
 
 require clickhouse_scanner

@@ -34,9 +34,8 @@ static bool CallsQueryConstantFunction(const Expression &expr) {
 		return true;
 	}
 	bool result = false;
-	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-		result = result || CallsQueryConstantFunction(child);
-	});
+	ExpressionIterator::EnumerateChildren(
+	    expr, [&](const Expression &child) { result = result || CallsQueryConstantFunction(child); });
 	return result;
 }
 
@@ -83,71 +82,60 @@ string ClickhouseDdl::ColumnSql(ClientContext &context, const ColumnDefinition &
 	       ClickhouseDdlTypes::ToClickhouse(column.Type(), nullable) + DefaultValueSql(context, column);
 }
 
-void ClickhouseDdl::ValidateEngine(const string &engine) {
+//! Position just after the engine name `engine` starts with; 0 if it does not start with one
+static idx_t EngineNameEnd(const string &engine) {
 	idx_t position = 0;
-	auto is_identifier_start = [](char c) {
-		return StringUtil::CharacterIsAlpha(c) || c == '_';
-	};
-	auto is_identifier_char = [](char c) {
-		return StringUtil::CharacterIsAlphaNumeric(c) || c == '_';
-	};
-	bool valid = !engine.empty() && is_identifier_start(engine[0]);
-	while (valid && position < engine.size() && is_identifier_char(engine[position])) {
+	while (position < engine.size() && (engine[position] == '_' || StringUtil::CharacterIsAlpha(engine[position]) ||
+	                                    (position > 0 && StringUtil::CharacterIsDigit(engine[position])))) {
 		position++;
 	}
-	if (valid && position < engine.size()) {
-		if (engine[position] != '(') {
-			valid = false;
-		} else {
-			// one parenthesized argument list, balanced and closing exactly at the end of the string. Parens
-			// inside a single-quoted string (e.g. a ZooKeeper path argument) do not count, and a backslash
-			// escapes the character after it (matching ClickhouseUtils::QuoteLiteral's own escaping), so a
-			// quote or backslash inside the string never ends it early
-			idx_t depth = 0;
-			bool in_string = false;
-			for (idx_t i = position; valid && i < engine.size(); i++) {
-				char c = engine[i];
-				if (in_string) {
-					if (c == '\\' && i + 1 < engine.size()) {
-						i++;
-					} else if (c == '\'') {
-						in_string = false;
-					}
-				} else if (c == '\'') {
-					in_string = true;
-				} else if (c == '(') {
-					depth++;
-				} else if (c == ')') {
-					if (depth == 0) {
-						valid = false;
-					} else {
-						depth--;
-						if (depth == 0 && i != engine.size() - 1) {
-							// the group closed before the end of the string (e.g. trailing "ORDER BY (id)")
-							valid = false;
-						}
-					}
-				}
+	return position;
+}
+
+//! Whether `text` is one parenthesized group, balanced and closing exactly at its end (not, e.g., before a trailing
+//! "ORDER BY (id)"). Parentheses inside a single-quoted string (e.g. a ZooKeeper path argument) do not count, and a
+//! backslash escapes the character after it, matching ClickhouseUtils::QuoteLiteral's own escaping
+static bool IsParenthesizedGroup(const string &text) {
+	if (text.empty() || text[0] != '(') {
+		return false;
+	}
+	idx_t depth = 0;
+	bool in_string = false;
+	for (idx_t i = 0; i < text.size(); i++) {
+		auto c = text[i];
+		if (in_string) {
+			if (c == '\\') {
+				i++;
+			} else if (c == '\'') {
+				in_string = false;
 			}
-			if (in_string || depth != 0) {
-				valid = false;
+		} else if (c == '\'') {
+			in_string = true;
+		} else if (c == '(') {
+			depth++;
+		} else if (c == ')') {
+			depth--;
+			if (depth == 0) {
+				return i == text.size() - 1;
 			}
 		}
 	}
-	if (!valid) {
-		throw InvalidInputException("Invalid ch_default_table_engine \"%s\": expected an engine name, optionally "
-		                            "followed by its arguments, e.g. MergeTree or "
-		                            "ReplicatedMergeTree('/clickhouse/tables/{shard}/t', '{replica}')",
-		                            engine);
+	return false;
+}
+
+void ClickhouseDdl::ValidateEngine(const string &engine) {
+	auto name_end = EngineNameEnd(engine);
+	if (name_end > 0 && (name_end == engine.size() || IsParenthesizedGroup(engine.substr(name_end)))) {
+		return;
 	}
+	throw InvalidInputException("Invalid ch_default_table_engine \"%s\": expected an engine name, optionally "
+	                            "followed by its arguments, e.g. MergeTree or "
+	                            "ReplicatedMergeTree('/clickhouse/tables/{shard}/t', '{replica}')",
+	                            engine);
 }
 
 string ClickhouseDdl::TableEngine(ClientContext &context) {
-	string engine = "MergeTree";
-	Value value;
-	if (context.TryGetCurrentSetting("ch_default_table_engine", value) && !value.IsNull()) {
-		engine = StringValue::Get(value);
-	}
+	auto engine = ClickhouseUtils::GetSetting(context, "ch_default_table_engine").ToString();
 	ValidateEngine(engine);
 	return engine;
 }
@@ -225,31 +213,24 @@ string ClickhouseDdl::CreateTableSql(ClientContext &context, const string &datab
 }
 
 void ClickhouseDdl::Execute(ClientContext &context, ClickhouseCatalog &catalog, const string &sql,
-                            const vector<std::pair<string, string>> &settings) {
-	try {
-		auto connection = catalog.StartWrite(context);
-		// Time/Time64 columns need this setting (ClickHouse 25.x); servers that do not know it ignore it
-		vector<std::pair<string, string>> query_settings {{"enable_time_time64_type", "1"}};
-		query_settings.insert(query_settings.end(), settings.begin(), settings.end());
-		connection->Execute(sql, query_settings);
-	} catch (...) {
-		// a failed statement can still have changed something
-		catalog.ClearCache();
-		throw;
-	}
-	catalog.ClearCache();
+                            const ClickhouseQuerySettings &settings) {
+	// Time/Time64 columns need this setting (ClickHouse 25.x); servers that do not know it ignore it
+	ClickhouseQuerySettings query_settings {{"enable_time_time64_type", "1"}};
+	query_settings.insert(query_settings.end(), settings.begin(), settings.end());
+	catalog.ExecuteAndClearCache(context, sql, query_settings);
 }
 
 optional_ptr<ClickhouseTableEntry> ClickhouseDdl::LookupTable(ClientContext &context, ClickhouseCatalog &catalog,
                                                               const string &database, const string &table) {
 	auto transaction = catalog.GetCatalogTransaction(context);
-	auto schema =
-	    catalog.LookupSchema(transaction, EntryLookupInfo(CatalogType::SCHEMA_ENTRY, QualifiedName(Identifier(database))),
-	                         OnEntryNotFound::RETURN_NULL);
+	auto schema = catalog.LookupSchema(transaction,
+	                                   EntryLookupInfo(CatalogType::SCHEMA_ENTRY, QualifiedName(Identifier(database))),
+	                                   OnEntryNotFound::RETURN_NULL);
 	if (!schema) {
 		return nullptr;
 	}
-	auto entry = schema->LookupEntry(transaction, EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(table))));
+	auto entry =
+	    schema->LookupEntry(transaction, EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(table))));
 	if (!entry) {
 		return nullptr;
 	}
@@ -314,9 +295,8 @@ static const ClickhouseColumnInfo &RequireColumn(const ClickhouseTableEntry &tab
 //! A column as the server has it now: the cached entry may be stale, and a MODIFY COLUMN built from a stale type
 //! would change more than asked
 struct ClickhouseServerColumn {
+	//! Its default_kind may also be EPHEMERAL
 	ClickhouseColumnInfo info;
-	//! system.columns.default_kind: "", DEFAULT, MATERIALIZED, ALIAS or EPHEMERAL
-	string default_kind;
 	//! Part of the sorting, primary, partition or sampling key
 	bool in_key = false;
 };
@@ -327,13 +307,13 @@ static ClickhouseServerColumn LoadServerColumn(ClickhouseConnection &connection,
 	           "is_in_sampling_key FROM system.columns WHERE database = " +
 	           ClickhouseUtils::QuoteLiteral(database) + " AND table = " + ClickhouseUtils::QuoteLiteral(table.name) +
 	           " AND name = " + ClickhouseUtils::QuoteLiteral(column);
-	for (auto &block : connection.Query(sql, ClickhouseConnection::ExtensionQuerySettings())) {
+	for (auto &block : connection.ExtensionQuery(sql)) {
 		if (block.GetRowCount() == 0) {
 			continue;
 		}
 		ClickhouseServerColumn result;
 		result.info = ClickhouseColumnInfo::Create(column, string(block[0]->As<clickhouse::ColumnString>()->At(0)));
-		result.default_kind = string(block[1]->As<clickhouse::ColumnString>()->At(0));
+		result.info.default_kind = string(block[1]->As<clickhouse::ColumnString>()->At(0));
 		result.in_key = block[2]->As<clickhouse::ColumnUInt8>()->At(0) != 0;
 		return result;
 	}
@@ -342,37 +322,23 @@ static ClickhouseServerColumn LoadServerColumn(ClickhouseConnection &connection,
 	                       column, table.name.GetIdentifierName());
 }
 
-//! Runs with ClickhouseConnection::ExtensionQuerySettings() plus `extra_settings`: the count reads every stored row
-//! that is not deleted, whatever the ATTACH's settings= say
-static uint64_t QueryCount(ClickhouseConnection &connection, const string &sql,
-                           const vector<std::pair<string, string>> &extra_settings = {}) {
-	auto settings = ClickhouseConnection::ExtensionQuerySettings();
-	settings.insert(settings.end(), extra_settings.begin(), extra_settings.end());
-	uint64_t count = 0;
-	for (auto &block : connection.Query(sql, settings)) {
-		if (block.GetRowCount() > 0) {
-			count = block[0]->As<clickhouse::ColumnUInt64>()->At(0);
-		}
-	}
-	return count;
-}
-
 //! How many rows of `qualified` satisfy `condition`, counting the rows a lightweight DELETE only masked: a mutation
 //! still rewrites (and converts) them. countIf, not WHERE: ClickHouse 25.8 answers WHERE n IS NULL with 0 for masked
 //! rows even with apply_deleted_mask = 0
 static uint64_t CountStoredRows(ClickhouseConnection &connection, const string &qualified, const string &condition) {
-	return QueryCount(connection, "SELECT countIf(" + condition + ") FROM " + qualified, {{"apply_deleted_mask", "0"}});
+	return connection.ExtensionCount("SELECT countIf(" + condition + ") FROM " + qualified,
+	                                 {{"apply_deleted_mask", "0"}});
 }
 
 //! Active parts of a MergeTree-family table that do not store `column` (written before it was added, and not merged
 //! or mutated since)
 static uint64_t CountPartsWithout(ClickhouseConnection &connection, const string &database,
                                   const ClickhouseTableEntry &table, const string &column) {
-	return QueryCount(connection, "SELECT countIf(NOT has(columns, " + ClickhouseUtils::QuoteLiteral(column) +
-	                                  ")) FROM (SELECT groupArray(column) AS columns FROM system.parts_columns WHERE "
-	                                  "database = " +
-	                                  ClickhouseUtils::QuoteLiteral(database) + " AND table = " +
-	                                  ClickhouseUtils::QuoteLiteral(table.name) + " AND active GROUP BY name)");
+	return connection.ExtensionCount("SELECT countIf(NOT has(columns, " + ClickhouseUtils::QuoteLiteral(column) +
+	                                 ")) FROM (SELECT groupArray(column) AS columns FROM system.parts_columns WHERE "
+	                                 "database = " +
+	                                 ClickhouseUtils::QuoteLiteral(database) + " AND table = " +
+	                                 ClickhouseUtils::QuoteLiteral(table.name) + " AND active GROUP BY name)");
 }
 
 //! Type and NOT NULL changes rewrite the column: ClickHouse refuses them on key columns (ALTER_OF_COLUMN_IS_FORBIDDEN),
@@ -383,7 +349,7 @@ static void ThrowIfNotRewritable(const ClickhouseServerColumn &column, const Cli
 		                              "ClickHouse table \"%s\", whose type ClickHouse cannot change",
 		                              column.info.name, table.name.GetIdentifierName());
 	}
-	if (column.default_kind == "ALIAS") {
+	if (column.info.default_kind == "ALIAS") {
 		throw NotImplementedException("Column \"%s\" of ClickHouse table \"%s\" is an ALIAS; change it with "
 		                              "clickhouse_execute() instead",
 		                              column.info.name, table.name.GetIdentifierName());
@@ -443,7 +409,7 @@ static void StoreInEveryPart(ClientContext &context, ClickhouseCatalog &catalog,
 	auto quoted = ClickhouseUtils::QuoteIdentifier(name);
 	// MATERIALIZE COLUMN refuses a column without a default (BAD_ARGUMENTS); rewriting it with itself stores the value
 	// it reads as
-	auto sql = column.default_kind.empty()
+	auto sql = column.info.default_kind.empty()
 	               ? "ALTER TABLE " + qualified + " UPDATE " + quoted + " = " + quoted + " WHERE 1"
 	               : "ALTER TABLE " + qualified + " MATERIALIZE COLUMN " + quoted;
 	ClickhouseDdl::Execute(context, catalog, sql, {sync});
@@ -477,17 +443,17 @@ static ClickhouseAlterStatement SetDefault(ClientContext &context, ClickhouseCat
 			missing_parts = CountPartsWithout(connection.GetConnection(), database, table, column.info.name);
 		}
 	}
-	if (column.default_kind == "MATERIALIZED" || column.default_kind == "ALIAS") {
+	if (column.info.default_kind == "MATERIALIZED" || column.info.default_kind == "ALIAS") {
 		// MODIFY COLUMN … DEFAULT would silently turn it into a DEFAULT column
 		throw NotImplementedException("Column \"%s\" of ClickHouse table \"%s\" is %s, not a column with a DEFAULT; "
 		                              "change it with clickhouse_execute() instead",
-		                              column.info.name, table.name.GetIdentifierName(), column.default_kind);
+		                              column.info.name, table.name.GetIdentifierName(), column.info.default_kind);
 	}
 	auto qualified = ClickhouseUtils::QualifiedName(database, table.name);
 	string sql;
 	if (!info.expression) {
 		// DROP DEFAULT: ClickHouse refuses REMOVE DEFAULT for a column without one
-		if (column.default_kind.empty()) {
+		if (column.info.default_kind.empty()) {
 			return {};
 		}
 		sql = ModifyColumn(qualified, column.info, "REMOVE DEFAULT");
@@ -556,52 +522,13 @@ static bool IsPlainTypeChange(const ChangeColumnTypeInfo &info) {
 	return !column.IsQualified() && column.GetColumnName() == info.GetColumnName();
 }
 
-static bool IsNested(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::LIST:
-	case LogicalTypeId::ARRAY:
-	case LogicalTypeId::STRUCT:
-	case LogicalTypeId::MAP:
-	case LogicalTypeId::UNION:
-		return true;
-	default:
-		return false;
-	}
-}
-
-//! Bits and signedness of an integer type; false for any other type
-static bool GetIntegerRange(const LogicalType &type, idx_t &bits, bool &is_signed) {
-	switch (type.id()) {
-	case LogicalTypeId::TINYINT:
-	case LogicalTypeId::UTINYINT:
-		bits = 8;
-		break;
-	case LogicalTypeId::SMALLINT:
-	case LogicalTypeId::USMALLINT:
-		bits = 16;
-		break;
-	case LogicalTypeId::INTEGER:
-	case LogicalTypeId::UINTEGER:
-		bits = 32;
-		break;
-	case LogicalTypeId::BIGINT:
-	case LogicalTypeId::UBIGINT:
-		bits = 64;
-		break;
-	case LogicalTypeId::HUGEINT:
-	case LogicalTypeId::UHUGEINT:
-		bits = 128;
-		break;
-	default:
-		return false;
-	}
-	is_signed = type.IsSigned();
-	return true;
+static idx_t IntegerBits(const LogicalType &type) {
+	return GetTypeIdSize(type.InternalType()) * 8;
 }
 
 //! Decimal digits of the largest magnitude an integer type holds: 255 or -128, ..., 18446744073709551615
-static idx_t IntegerDigits(idx_t bits, bool is_signed) {
-	switch (bits) {
+static idx_t IntegerDigits(const LogicalType &type) {
+	switch (IntegerBits(type)) {
 	case 8:
 		return 3;
 	case 16:
@@ -609,7 +536,7 @@ static idx_t IntegerDigits(idx_t bits, bool is_signed) {
 	case 32:
 		return 10;
 	case 64:
-		return is_signed ? 19 : 20;
+		return type.IsSigned() ? 19 : 20;
 	default:
 		return 39;
 	}
@@ -621,9 +548,8 @@ static idx_t IntegerDigits(idx_t bits, bool is_signed) {
 //! whatever the stored values, since ClickHouse converts out-of-range values without an error (3000000000 to Int32,
 //! -1 to UInt32, 12345.67 into Decimal(4, 2), 1900-01-01 to DateTime)
 static bool KeepsEveryValue(const LogicalType &source, const LogicalType &target) {
-	idx_t source_bits = 0;
-	bool source_signed = false;
-	auto integer_source = GetIntegerRange(source, source_bits, source_signed);
+	auto integer_source = source.IsIntegral();
+	auto source_bits = integer_source ? IntegerBits(source) : 0;
 	switch (target.id()) {
 	case LogicalTypeId::VARCHAR:
 		return !target.IsJSONType() &&
@@ -637,7 +563,7 @@ static bool KeepsEveryValue(const LogicalType &source, const LogicalType &target
 	case LogicalTypeId::DECIMAL: {
 		auto integer_digits = DecimalType::GetWidth(target) - DecimalType::GetScale(target);
 		if (integer_source) {
-			return integer_digits >= IntegerDigits(source_bits, source_signed);
+			return integer_digits >= IntegerDigits(source);
 		}
 		return source.id() == LogicalTypeId::DECIMAL &&
 		       DecimalType::GetScale(target) >= DecimalType::GetScale(source) &&
@@ -647,12 +573,9 @@ static bool KeepsEveryValue(const LogicalType &source, const LogicalType &target
 		// midnight; DateTime64(6) holds all of Date32's range. Not TIMESTAMPTZ: DuckDB takes midnight in the session's
 		// time zone
 		return source.id() == LogicalTypeId::DATE;
-	default: {
-		idx_t target_bits = 0;
-		bool target_signed = false;
-		return integer_source && GetIntegerRange(target, target_bits, target_signed) && target_bits > source_bits &&
-		       (target_signed || !source_signed);
-	}
+	default:
+		return integer_source && target.IsIntegral() && IntegerBits(target) > source_bits &&
+		       (target.IsSigned() || !source.IsSigned());
 	}
 }
 
@@ -674,7 +597,7 @@ static ClickhouseAlterStatement ChangeType(ClickhouseCatalog &catalog, const str
 		return {};
 	}
 	auto &name = column.info.name;
-	if (IsNested(source) || IsNested(target)) {
+	if (source.IsNested() || target.IsNested()) {
 		// an element that does not convert becomes NULL (['1', 'x'] to [1, NULL])
 		throw NotImplementedException("Cannot change the type of column \"%s\" of ClickHouse table \"%s\": only scalar "
 		                              "columns can change type through ALTER TABLE; use clickhouse_execute() instead",
@@ -734,7 +657,7 @@ ClickhouseAlterStatement ClickhouseDdl::AlterTable(ClientContext &context, Click
 			// Buffer and Merge proxies) gives them NULL or the type's zero, and cannot store the column afterwards
 			// (a mutation finds it in no block)
 			auto connection = catalog.GetConnectionPool().GetConnection();
-			if (QueryCount(connection.GetConnection(), "SELECT count() FROM " + qualified) > 0) {
+			if (connection->ExtensionCount("SELECT count() FROM " + qualified) > 0) {
 				throw NotImplementedException(
 				    "Cannot add column \"%s\" with a DEFAULT to ClickHouse table \"%s\" (engine %s): it holds rows, "
 				    "which ClickHouse would give NULL rather than the default (only MergeTree-family tables compute it "
@@ -762,20 +685,16 @@ ClickhouseAlterStatement ClickhouseDdl::AlterTable(ClientContext &context, Click
 	}
 	case AlterTableType::RENAME_COLUMN: {
 		auto &rename = info.Cast<RenameColumnInfo>();
-		auto column = ResolveColumn(table, rename.old_name);
-		if (!column) {
-			throw CatalogException("Column with name \"%s\" does not exist in ClickHouse table \"%s\"",
-			                       rename.old_name.GetIdentifierName(), table.name.GetIdentifierName());
-		}
+		auto &column = RequireColumn(table, rename.old_name);
 		// renaming a column to another spelling of its own name (id -> ID) is fine; to any other column's is not
 		for (auto &other : table.GetClickhouseColumns()) {
-			if (&other != column.get() && Identifier(other.name) == rename.new_name) {
+			if (&other != &column && Identifier(other.name) == rename.new_name) {
 				throw CatalogException("Column with name \"%s\" already exists in ClickHouse table \"%s\"%s",
 				                       rename.new_name.GetIdentifierName(), table.name.GetIdentifierName(),
 				                       SpelledAs(other, rename.new_name));
 			}
 		}
-		return {"ALTER TABLE " + qualified + " RENAME COLUMN " + ClickhouseUtils::QuoteIdentifier(column->name) +
+		return {"ALTER TABLE " + qualified + " RENAME COLUMN " + ClickhouseUtils::QuoteIdentifier(column.name) +
 		        " TO " + ClickhouseUtils::QuoteIdentifier(rename.new_name)};
 	}
 	case AlterTableType::RENAME_TABLE: {
@@ -785,11 +704,11 @@ ClickhouseAlterStatement ClickhouseDdl::AlterTable(ClientContext &context, Click
 	case AlterTableType::SET_DEFAULT:
 		return SetDefault(context, catalog, database, table, info.Cast<SetDefaultInfo>());
 	case AlterTableType::DROP_NOT_NULL:
-		return ChangeNullability(catalog, database, table, info.Cast<DropNotNullInfo>().column_path[0].GetIdentifierName(),
-		                         true);
+		return ChangeNullability(catalog, database, table,
+		                         info.Cast<DropNotNullInfo>().column_path[0].GetIdentifierName(), true);
 	case AlterTableType::SET_NOT_NULL:
-		return ChangeNullability(catalog, database, table, info.Cast<SetNotNullInfo>().column_path[0].GetIdentifierName(),
-		                         false);
+		return ChangeNullability(catalog, database, table,
+		                         info.Cast<SetNotNullInfo>().column_path[0].GetIdentifierName(), false);
 	case AlterTableType::ALTER_COLUMN_TYPE:
 		return ChangeType(catalog, database, table, info.Cast<ChangeColumnTypeInfo>());
 	default:

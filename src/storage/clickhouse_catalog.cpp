@@ -47,9 +47,8 @@ ClickhouseCatalog &ClickhouseCatalog::GetAttachedDatabase(ClientContext &context
 //! is ASCII-only, like StringUtil::CIEquals())
 static string ResolveSchemaOption(ClickhousePoolConnection &connection, const string &name) {
 	string match;
-	for (auto &block : connection->Query("SELECT name FROM system.databases WHERE lower(name) = lower(" +
-	                                         ClickhouseUtils::QuoteLiteral(name) + ") ORDER BY name",
-	                                     ClickhouseConnection::ExtensionQuerySettings())) {
+	for (auto &block : connection->ExtensionQuery("SELECT name FROM system.databases WHERE lower(name) = lower(" +
+	                                              ClickhouseUtils::QuoteLiteral(name) + ") ORDER BY name")) {
 		auto names = block[0]->As<clickhouse::ColumnString>();
 		for (size_t row = 0; row < block.GetRowCount(); row++) {
 			string candidate(names->At(row));
@@ -124,7 +123,8 @@ optional_ptr<CatalogEntry> ClickhouseCatalog::CreateSchema(CatalogTransaction tr
 		if (info.SchemaName() != Identifier(options.schema)) {
 			throw CatalogException("Cannot create schema \"%s\": \"%s\" was attached with SCHEMA '%s' and shows no "
 			                       "other ClickHouse database; use clickhouse_execute() to create it",
-			                       info.SchemaName().GetIdentifierName(), GetName().GetIdentifierName(), options.schema);
+			                       info.SchemaName().GetIdentifierName(), GetName().GetIdentifierName(),
+			                       options.schema);
 		}
 		// the one name the schema list shows
 		info.SetSchema(Identifier(options.schema));
@@ -153,21 +153,12 @@ void ClickhouseCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 		}
 		throw CatalogException("Schema with name \"%s\" does not exist!", drop_name.GetIdentifierName());
 	}
-	auto database = schema->name;
+	auto &database = schema->name.GetIdentifierName();
 	if (!info.cascade) {
 		// DROP DATABASE drops everything in it: match DuckDB, which refuses to drop a non-empty schema without
 		// CASCADE
-		idx_t table_count = 0;
-		{
-			auto connection = connection_pool->GetConnection();
-			for (auto &block : connection->Query("SELECT count() FROM system.tables WHERE database = " +
-			                                         ClickhouseUtils::QuoteLiteral(database),
-			                                     ClickhouseConnection::ExtensionQuerySettings())) {
-				if (block.GetRowCount() > 0) {
-					table_count = block[0]->As<clickhouse::ColumnUInt64>()->At(0);
-				}
-			}
-		}
+		auto table_count = connection_pool->GetConnection()->ExtensionCount(
+		    "SELECT count() FROM system.tables WHERE database = " + ClickhouseUtils::QuoteLiteral(database));
 		if (table_count > 0) {
 			throw CatalogException("Cannot drop ClickHouse database \"%s\": it contains %d table(s); use DROP SCHEMA "
 			                       "… CASCADE to drop it with everything in it",
@@ -188,7 +179,7 @@ optional_ptr<SchemaCatalogEntry> ClickhouseCatalog::LookupSchema(CatalogTransact
                                                                  const EntryLookupInfo &schema_lookup,
                                                                  OnEntryNotFound if_not_found) {
 	auto &context = transaction.GetContext();
-	auto &schema_name = schema_lookup.GetEntryName();
+	Identifier schema_name(schema_lookup.GetEntryName());
 	auto entry = schemas.GetEntry(context, schema_name);
 	if (!entry && schema_name == DEFAULT_SCHEMA) {
 		// "main" refers to the SCHEMA database, else to the database named in the connection settings
@@ -201,14 +192,15 @@ optional_ptr<SchemaCatalogEntry> ClickhouseCatalog::LookupSchema(CatalogTransact
 		if (if_not_found == OnEntryNotFound::RETURN_NULL) {
 			return nullptr;
 		}
-		throw BinderException("ClickHouse database \"%s\" not found", schema_name);
+		throw BinderException("ClickHouse database \"%s\" not found", schema_name.GetIdentifierName());
 	}
 	return &entry->Cast<SchemaCatalogEntry>();
 }
 
 void ClickhouseCatalog::ThrowIfReadOnly() const {
 	if (GetAttached().IsReadOnly()) {
-		ClickhouseUtils::ThrowReadOnly(GetName());
+		throw PermissionException("Cannot write to ClickHouse database \"%s\": it is attached in read-only mode",
+		                          GetName().GetIdentifierName());
 	}
 }
 
@@ -219,6 +211,20 @@ ClickhousePoolConnection ClickhouseCatalog::StartWrite(ClientContext &context) {
 	// was sent to ClickHouse, so a later ROLLBACK should not warn about an uncommitted write
 	ClickhouseTransaction::Get(context, *this).MarkWritten();
 	return connection;
+}
+
+bool ClickhouseCatalog::ExecuteAndClearCache(ClientContext &context, const string &sql,
+                                             const ClickhouseQuerySettings &query_settings) {
+	bool returned_no_rows;
+	try {
+		returned_no_rows = StartWrite(context)->Execute(sql, query_settings);
+	} catch (...) {
+		// a failed statement can still have changed something (e.g. a multi-part ALTER)
+		ClearCache();
+		throw;
+	}
+	ClearCache();
+	return returned_no_rows;
 }
 
 PhysicalOperator &ClickhouseCatalog::PlanCreateTableAs(ClientContext &context, PhysicalPlanGenerator &planner,
@@ -237,7 +243,8 @@ PhysicalOperator &ClickhouseCatalog::PlanCreateTableAs(ClientContext &context, P
 	}
 	// only the owned CreateTableInfo is kept: BoundCreateTableInfo::schema is a reference into this catalog's cache
 	auto create_info = unique_ptr_cast<CreateInfo, CreateTableInfo>(std::move(op.info->base));
-	auto &insert = planner.Make<ClickhouseInsert>(op, *this, op.schema.name.GetIdentifierName(), std::move(create_info));
+	auto &insert =
+	    planner.Make<ClickhouseInsert>(op, *this, op.schema.name.GetIdentifierName(), std::move(create_info));
 	insert.children.push_back(plan);
 	return insert;
 }
@@ -255,7 +262,7 @@ PhysicalOperator &ClickhouseCatalog::PlanInsert(ClientContext &context, Physical
 	// DuckDB's own planner adds a projection filling in the DEFAULTs of unlisted columns
 	// (ResolveDefaultsProjection); it is skipped on purpose, so ClickHouse applies its own defaults instead
 	auto &table = op.table.Cast<ClickhouseTableEntry>();
-	auto columns = ClickhouseInsert::GetInsertColumns(table, op);
+	auto columns = ClickhouseInsert::GetInsertColumns(table, op.bound_defaults);
 	auto &insert = planner.Make<ClickhouseInsert>(op, table, std::move(columns));
 	insert.children.push_back(*plan);
 	return insert;
@@ -267,7 +274,7 @@ PhysicalOperator &ClickhouseCatalog::PlanDelete(ClientContext &context, Physical
 	return planner.Make<ClickhouseDmlOperator>(op, ClickhouseDml::PlanDelete(op));
 }
 
-//! DuckDB v1.5.4 calls the overloads taking an already planned child only from the default implementations of the
+//! DuckDB calls the overloads taking an already planned child only from the default implementations of the
 //! logical-level PlanDelete/PlanUpdate, which ClickhouseCatalog overrides: never expected. A planned child cannot be
 //! translated into ClickHouse SQL, so the statement is refused (not an InternalException, which would invalidate
 //! the database instance)

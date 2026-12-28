@@ -391,8 +391,7 @@ ClickhouseDmlTarget ClickhouseDml::AnalyzeTarget(const string &statement, TableC
 			if (IsVirtualColumn(column_id) || column_id >= bind_data.columns.size()) {
 				throw NotImplementedException("filter on a virtual column");
 			}
-			auto sql = ClickhouseExpression::TranslateTableFilter(entry.Filter(), bind_data.columns[column_id].type,
-			                                                      ColumnSql(bind_data, column_id));
+			auto sql = ClickhouseExpression::TranslateTableFilter(entry.Filter(), ColumnSql(bind_data, column_id));
 			if (!sql.empty()) {
 				conditions.push_back(sql);
 			}
@@ -424,14 +423,13 @@ ClickhouseDmlStatement ClickhouseDml::PlanDelete(LogicalDelete &op) {
 	auto target = AnalyzeTarget("DELETE", op.table, *op.children[0]);
 	ClickhouseDmlStatement result;
 	result.catalog_name = op.table.catalog.GetName().GetIdentifierName();
+	result.description = "DELETE FROM " + target.qualified_name;
 	if (target.unbound_parameters) {
-		result.description = "DELETE FROM " + target.qualified_name;
 		result.unbound_parameters = true;
 		return result;
 	}
 	if (target.matches_nothing) {
 		// no count, no statement, no connection
-		result.description = "DELETE FROM " + target.qualified_name;
 		return result;
 	}
 	result.count_sql = "SELECT count() FROM " + target.qualified_name;
@@ -449,7 +447,6 @@ ClickhouseDmlStatement ClickhouseDml::PlanDelete(LogicalDelete &op) {
 		result.sql = result.description;
 	} else {
 		result.count_sql += " WHERE " + target.predicate;
-		result.description = "DELETE FROM " + target.qualified_name;
 		result.sql = result.description + " WHERE " + target.predicate;
 		// lightweight DELETE, synchronous (spec D3)
 		result.settings.emplace_back("lightweight_deletes_sync", "2");
@@ -626,38 +623,102 @@ static bool HoldsCoarseDateTime(const ClickhouseTypeNode &node) {
 	return false;
 }
 
-//! DuckDB 2.0 no longer leaves BOUND_DEFAULT on LogicalUpdate: SET col = DEFAULT is copied into
-//! the child projection from bound_defaults. User assignments are marked in
-//! ClickhouseTableEntry::GetDefaultExpressionForColumn so SET col = NULL is not mistaken for DEFAULT.
-static bool IsRewrittenDefault(const LogicalUpdate &op, idx_t assignment_idx, const Expression &expr) {
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_DEFAULT) {
-		return true;
-	}
-	if (expr.HasAlias() && expr.GetAlias() == Identifier("clickhouse_user_assignment")) {
+//! Whether SET assignment `assignment_idx` was written SET col = DEFAULT: DuckDB copies the column's default into the
+//! projection below the update, where only the mark on user assignments tells it from e.g. SET col = NULL
+static bool IsRewrittenDefault(const LogicalUpdate &op, idx_t assignment_idx) {
+	auto &expr = *op.expressions[assignment_idx];
+	auto &child = *op.children[0];
+	if (ClickhouseTableEntry::IsUserAssignment(expr) || expr.GetExpressionClass() != ExpressionClass::BOUND_REF ||
+	    child.type != LogicalOperatorType::LOGICAL_PROJECTION) {
 		return false;
 	}
-	if (op.children.empty() || op.children[0]->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+	auto source_idx = expr.Cast<BoundReferenceExpression>().Index();
+	auto column_idx = op.columns[assignment_idx].index;
+	if (source_idx >= child.expressions.size() || column_idx >= op.bound_defaults.size() ||
+	    !op.bound_defaults[column_idx]) {
 		return false;
 	}
-	auto &proj = op.children[0]->Cast<LogicalProjection>();
-	optional_idx source;
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
-		source = expr.Cast<BoundReferenceExpression>().Index();
-	} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-		source = expr.Cast<BoundColumnRefExpression>().Binding().column_index.GetIndex();
-	}
-	if (!source.IsValid() || source.GetIndex() >= proj.expressions.size()) {
+	auto &source = *child.expressions[source_idx];
+	return !ClickhouseTableEntry::IsUserAssignment(source) && source.Equals(*op.bound_defaults[column_idx]);
+}
+
+//! Refuses a SET of `column` to a value known to hold a NULL the column cannot: the mutation would fail on the first
+//! one and stay stuck. A NULL element fails it too, and isNull() of an Array, Tuple or Map is never true, so elements
+//! are decided here, from the constant or the ClickHouse type of the source column (both null for a computed value).
+//! Returns whether the value itself still has to be checked, row by row, before the mutation
+static bool MustCheckNulls(const ClickhouseTableEntry &table, const ClickhouseColumnInfo &column,
+                           optional_ptr<const BoundConstantExpression> constant,
+                           optional_ptr<const ClickhouseColumnInfo> source) {
+	auto can_hold_null = CanHoldNull(column.type_node);
+	if (constant) {
+		if (!can_hold_null && constant->GetValue().IsNull()) {
+			throw ConstraintException("NOT NULL constraint failed: %s.%s", table.name.GetIdentifierName(), column.name);
+		}
+		if (HoldsNullElement(constant->GetValue(), column.type_node)) {
+			throw ConstraintException("NOT NULL constraint failed: %s.%s (an element of the new value is NULL, "
+			                          "which ClickHouse type %s cannot store)",
+			                          table.name.GetIdentifierName(), column.name, column.clickhouse_type);
+		}
 		return false;
 	}
-	auto &src = *proj.expressions[source.GetIndex()];
-	if (src.HasAlias() && src.GetAlias() == Identifier("clickhouse_user_assignment")) {
-		return false;
+	if (!source) {
+		if (MayGetNullElement(column.type_node, nullptr)) {
+			throw NotImplementedException("SET of column \"%s\" (%s) to a computed value, whose elements could be "
+			                              "NULL where the column's cannot",
+			                              column.name, column.clickhouse_type);
+		}
+		return !can_hold_null;
 	}
-	auto storage_idx = op.columns[assignment_idx].index;
-	if (storage_idx >= op.bound_defaults.size() || !op.bound_defaults[storage_idx]) {
-		return false;
+	if (MayGetNullElement(column.type_node, &source->type_node)) {
+		throw NotImplementedException("SET of column \"%s\" (%s) to column \"%s\" (%s), whose elements can "
+		                              "be NULL where the column's cannot",
+		                              column.name, column.clickhouse_type, source->name, source->clickhouse_type);
 	}
-	return src.Equals(*op.bound_defaults[storage_idx]);
+	return !can_hold_null && CanHoldNull(source->type_node);
+}
+
+//! ClickHouse SQL for a non-NULL SET value of `column`, a type ConvertedOnServer. The mutation would parse the text:
+//! into NULL for a Nullable column, or failing, which leaves it stuck. So only a constant is accepted, converted
+//! strictly like an INSERT does (and checked before the mutation, see ClickhouseDmlStatement::check_sql)
+static string ParsedAssignment(const ClickhouseColumnInfo &column,
+                               optional_ptr<const BoundConstantExpression> constant) {
+	auto &base = ClickhouseTypeWrappers::Of(column.type_node).base;
+	if (!ParsedFromTextExactly(base)) {
+		// e.g. text out of an Int256's range wraps around, a Decimal256 truncates excess digits, a typed JSON path
+		// truncates a number, a Variant keeps a JSON string's quotes, a BFloat16 is rounded
+		throw NotImplementedException("SET of column \"%s\" (%s): ClickHouse converts the new value on the "
+		                              "server, not always exactly",
+		                              column.name, column.clickhouse_type);
+	}
+	if (!constant) {
+		throw NotImplementedException("SET of column \"%s\" (%s) to a value that is not a constant: "
+		                              "ClickHouse parses it from text",
+		                              column.name, column.clickhouse_type);
+	}
+	return ClickhouseWriter::ParseText(base, ClickhouseExpression::Literal(constant->GetValue()));
+}
+
+//! `value`, the translation of a SET value of DuckDB type `type`, ready for the CAST to the ClickHouse type of
+//! `column`. DuckDB's binder casts every SET value to the column's DuckDB type, and that cast is part of `value`
+//! (rounded where DuckDB rounds). The CAST to the ClickHouse type then converts the column's DuckDB type into its
+//! ClickHouse type: exact for a type that is not ConvertedOnServer, except for DateTime and DateTime64(p < 6), floored
+//! here first like an INSERT
+static string PrepareAssignment(const ClickhouseColumnInfo &column, string value, const LogicalType &type) {
+	if (type != column.type) {
+		// should the value's type ever differ from the column's, that first cast is checked (and rounded) here
+		value =
+		    ClickhouseExpression::Cast(value, type, column.type, ClickhouseDdlTypes::ToClickhouse(column.type, true));
+	}
+	auto precision = ClickhouseTypes::DateTimePrecision(column.type_node);
+	if (precision.IsValid() && precision.GetIndex() < 6) {
+		return FloorTimestamp(value, precision.GetIndex());
+	}
+	if (HoldsCoarseDateTime(column.type_node)) {
+		throw NotImplementedException("SET of column \"%s\" (%s), whose DateTime elements ClickHouse's CAST would "
+		                              "truncate toward zero where an INSERT floors them",
+		                              column.name, column.clickhouse_type);
+	}
+	return value;
 }
 
 ClickhouseDmlStatement ClickhouseDml::PlanUpdate(ClientContext &context, LogicalUpdate &op) {
@@ -676,9 +737,8 @@ ClickhouseDmlStatement ClickhouseDml::PlanUpdate(ClientContext &context, Logical
 		if (op.columns[i].index >= columns.size()) {
 			ThrowUnsupportedShape("UPDATE", op.table, "SET of an unknown column");
 		}
-		if (IsRewrittenDefault(op, i, *op.expressions[i])) {
-			// ClickHouse has no DEFAULT in ALTER TABLE … UPDATE. DuckDB 2.0 rewrites SET col = DEFAULT
-			// into a BoundRef/BoundColumnRef of the bound default (no longer BOUND_DEFAULT).
+		if (IsRewrittenDefault(op, i)) {
+			// ClickHouse has no DEFAULT in ALTER TABLE … UPDATE
 			ThrowUnsupportedShape("UPDATE", op.table, "SET " + columns[op.columns[i].index].name + " = DEFAULT");
 		}
 	}
@@ -703,105 +763,43 @@ ClickhouseDmlStatement ClickhouseDml::PlanUpdate(ClientContext &context, Logical
 			auto column_id = op.columns[i].index;
 			auto &column = columns[column_id];
 			auto &expr = *op.expressions[i];
-			// whether the value must be checked for NULLs, which the column cannot hold: the mutation would fail on
-			// the first one and stay stuck. A column that cannot hold NULL cannot give one either
-			bool check_nulls = !CanHoldNull(column.type_node);
-			optional_idx source;
+			optional_ptr<const ClickhouseColumnInfo> source;
 			if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
-				source = UnchangedScanColumn(child, expr.Cast<BoundReferenceExpression>().Index());
-				if (source.IsValid() && source.GetIndex() == column_id) {
-					// col = col: DuckDB adds every column like this to some UPDATEs (e.g. of an array column, which
-					// it turns into DELETE + INSERT); sending them would fail on key columns
-					continue;
-				}
-				if (source.IsValid() && !CanHoldNull(columns[source.GetIndex()].type_node)) {
-					check_nulls = false;
+				auto source_id = UnchangedScanColumn(child, expr.Cast<BoundReferenceExpression>().Index());
+				if (source_id.IsValid()) {
+					source = &columns[source_id.GetIndex()];
 				}
 			}
-			auto constant = ResolveConstant(expr, child);
-			// a NULL element also fails the mutation, and isNull() of an Array, Tuple or Map is never true: decided
-			// here, from the constant or the ClickHouse type of the source column
-			if (constant) {
-				if (check_nulls && constant->GetValue().IsNull()) {
-					throw ConstraintException("NOT NULL constraint failed: %s.%s",
-					                          target.table.name.GetIdentifierName(), column.name);
-				}
-				if (HoldsNullElement(constant->GetValue(), column.type_node)) {
-					throw ConstraintException("NOT NULL constraint failed: %s.%s (an element of the new value is NULL, "
-					                          "which ClickHouse type %s cannot store)",
-					                          target.table.name.GetIdentifierName(), column.name,
-					                          column.clickhouse_type);
-				}
-				check_nulls = false;
-			} else if (source.IsValid()) {
-				auto &source_column = columns[source.GetIndex()];
-				if (MayGetNullElement(column.type_node, &source_column.type_node)) {
-					throw NotImplementedException("SET of column \"%s\" (%s) to column \"%s\" (%s), whose elements can "
-					                              "be NULL where the column's cannot",
-					                              column.name, column.clickhouse_type, source_column.name,
-					                              source_column.clickhouse_type);
-				}
-			} else if (MayGetNullElement(column.type_node, nullptr)) {
-				throw NotImplementedException("SET of column \"%s\" (%s) to a computed value, whose elements could be "
-				                              "NULL where the column's cannot",
-				                              column.name, column.clickhouse_type);
-			}
-			if (ConvertedOnServer(column.type_node)) {
-				auto &base = ClickhouseTypeWrappers::Of(column.type_node).base;
-				if (constant && constant->GetValue().IsNull()) {
-					// exact whatever the type (a column that cannot hold NULL was refused above)
-					assignments.push_back(ClickhouseUtils::QuoteIdentifier(column.name) + " = CAST(NULL AS " +
-					                      column.clickhouse_type + ")");
-					continue;
-				}
-				if (!ParsedFromTextExactly(base)) {
-					// e.g. text out of an Int256's range wraps around, a Decimal256 truncates excess digits, a typed
-					// JSON path truncates a number, a Variant keeps a JSON string's quotes, a BFloat16 is rounded
-					throw NotImplementedException("SET of column \"%s\" (%s): ClickHouse converts the new value on the "
-					                              "server, not always exactly",
-					                              column.name, column.clickhouse_type);
-				}
-				// the mutation would parse the text: into NULL for a Nullable column, or failing, which leaves it
-				// stuck. A constant is converted strictly, like an INSERT does, and checked first (check_sql)
-				if (!constant) {
-					throw NotImplementedException("SET of column \"%s\" (%s) to a value that is not a constant: "
-					                              "ClickHouse parses it from text",
-					                              column.name, column.clickhouse_type);
-				}
-				auto literal =
-				    ClickhouseExpression::Translate(expr, [&](idx_t index) { return ResolveOutput(child, index); });
-				auto assigned =
-				    "CAST(" + ClickhouseWriter::ParseText(base, literal) + " AS " + column.clickhouse_type + ")";
-				checked_values.push_back(assigned);
-				assignments.push_back(ClickhouseUtils::QuoteIdentifier(column.name) + " = " + assigned);
+			if (source.get() == &column) {
+				// col = col: DuckDB adds every column like this to some UPDATEs (e.g. of an array column, which
+				// it turns into DELETE + INSERT); sending them would fail on key columns
 				continue;
 			}
-			auto value =
-			    ClickhouseExpression::Translate(expr, [&](idx_t index) { return ResolveOutput(child, index); });
-			// DuckDB's binder casts every SET value to the column's DuckDB type, and that cast is part of `expr`
-			// (translated, and rounded where DuckDB rounds, above). The CAST to the ClickHouse type below then
-			// converts the column's DuckDB type into its ClickHouse type: exact for the types left here, except for
-			// DateTime and DateTime64(p < 6), floored first like an INSERT. Should the value's type ever differ from
-			// the column's, that first cast is checked (and rounded) here
-			if (expr.GetReturnType() != column.type) {
-				value = ClickhouseExpression::Cast(value, expr.GetReturnType(), column.type,
-				                                   ClickhouseDdlTypes::ToClickhouse(column.type, true));
+			auto constant = ResolveConstant(expr, child);
+			auto check_nulls = MustCheckNulls(target.table, column, constant, source);
+			string value;
+			bool parsed_from_text = false;
+			if (constant && constant->GetValue().IsNull()) {
+				// exact whatever the type (a column that cannot hold NULL was refused above)
+				value = "NULL";
+			} else if (ConvertedOnServer(column.type_node)) {
+				value = ParsedAssignment(column, constant);
+				parsed_from_text = true;
+			} else {
+				value = PrepareAssignment(
+				    column,
+				    ClickhouseExpression::Translate(expr, [&](idx_t index) { return ResolveOutput(child, index); }),
+				    expr.GetReturnType());
 			}
-			auto precision = ClickhouseTypes::DateTimePrecision(column.type_node);
-			if (precision.IsValid() && precision.GetIndex() < 6) {
-				value = FloorTimestamp(value, precision.GetIndex());
-			} else if (HoldsCoarseDateTime(column.type_node)) {
-				throw NotImplementedException(
-				    "SET of column \"%s\" (%s), whose DateTime elements ClickHouse's CAST would truncate toward zero "
-				    "where an INSERT floors them",
-				    column.name, column.clickhouse_type);
+			auto assigned = "CAST(" + value + " AS " + column.clickhouse_type + ")";
+			if (parsed_from_text) {
+				checked_values.push_back(assigned);
 			}
 			if (check_nulls) {
 				null_counts.push_back("countIf(isNull(" + value + "))");
 				result.null_check_columns.push_back(column.name);
 			}
-			assignments.push_back(ClickhouseUtils::QuoteIdentifier(column.name) + " = CAST(" + value + " AS " +
-			                      column.clickhouse_type + ")");
+			assignments.push_back(ClickhouseUtils::QuoteIdentifier(column.name) + " = " + assigned);
 		}
 	} catch (NotImplementedException &ex) {
 		ErrorData error(ex);
@@ -829,17 +827,31 @@ ClickhouseDmlStatement ClickhouseDml::PlanUpdate(ClientContext &context, Logical
 }
 
 std::pair<string, string> ClickhouseDml::MutationsSyncSetting(ClientContext &context) {
-	Value mutations_sync;
-	string sync = "2";
-	if (context.TryGetCurrentSetting("ch_mutations_sync", mutations_sync) && !mutations_sync.IsNull()) {
-		sync = mutations_sync.ToString();
-	}
-	return {"mutations_sync", sync};
+	return {"mutations_sync", ClickhouseUtils::GetSetting(context, "ch_mutations_sync").ToString()};
 }
 
 ClickhouseDmlOperator::ClickhouseDmlOperator(PhysicalPlan &physical_plan, LogicalOperator &op,
                                              ClickhouseDmlStatement statement_p)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, op.types, 1), statement(std::move(statement_p)) {
+}
+
+//! Runs statement.null_check_sql. Throws ConstraintException for the first column that would get a NULL
+static void CheckNulls(ClickhouseConnection &connection, const ClickhouseDmlStatement &statement) {
+	for (auto &block : connection.ExtensionQuery(statement.null_check_sql, {{"apply_deleted_mask", "0"}})) {
+		if (block.GetRowCount() == 0) {
+			continue;
+		}
+		for (idx_t i = 0; i < statement.null_check_columns.size(); i++) {
+			auto nulls = block[i]->As<clickhouse::ColumnUInt64>()->At(0);
+			if (nulls > 0) {
+				throw ConstraintException(
+				    "NOT NULL constraint failed: %s.%s (the new value is NULL in %d row(s) the WHERE clause "
+				    "matches, counting deleted rows not purged yet: ALTER TABLE … APPLY DELETED MASK purges "
+				    "those); nothing was changed",
+				    statement.table_name, statement.null_check_columns[i], nulls);
+			}
+		}
+	}
 }
 
 SourceResultType ClickhouseDmlOperator::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
@@ -857,47 +869,12 @@ SourceResultType ClickhouseDmlOperator::GetDataInternal(ExecutionContext &contex
 		auto connection = catalog.StartWrite(context.client);
 		if (!statement.check_sql.empty()) {
 			// the same conversions as the statement's: one that fails throws ClickHouse's error here
-			connection->Query(statement.check_sql, ClickhouseConnection::ExtensionQuerySettings());
+			connection->ExtensionQuery(statement.check_sql);
 		}
 		if (!statement.null_check_sql.empty()) {
-			auto settings = ClickhouseConnection::ExtensionQuerySettings();
-			settings.emplace_back("apply_deleted_mask", "0");
-			for (auto &block : connection->Query(statement.null_check_sql, settings)) {
-				if (block.GetRowCount() == 0) {
-					continue;
-				}
-				if (block.GetColumnCount() != statement.null_check_columns.size()) {
-					throw InvalidInputException("%s: unexpected result for the NULL check (%s)", statement.description,
-					                            statement.null_check_sql);
-				}
-				for (idx_t i = 0; i < statement.null_check_columns.size(); i++) {
-					auto nulls = block[i]->As<clickhouse::ColumnUInt64>();
-					if (!nulls) {
-						throw InvalidInputException("%s: unexpected result for the NULL check (%s)",
-						                            statement.description, statement.null_check_sql);
-					}
-					if (nulls->At(0) > 0) {
-						throw ConstraintException(
-						    "NOT NULL constraint failed: %s.%s (the new value is NULL in %d row(s) the WHERE clause "
-						    "matches, counting deleted rows not purged yet: ALTER TABLE … APPLY DELETED MASK purges "
-						    "those); nothing was changed",
-						    statement.table_name, statement.null_check_columns[i], nulls->At(0));
-					}
-				}
-			}
+			CheckNulls(connection.GetConnection(), statement);
 		}
-		// the count is an ordinary query, which an ATTACH's settings= would reach without ExtensionQuerySettings
-		for (auto &block : connection->Query(statement.count_sql, ClickhouseConnection::ExtensionQuerySettings())) {
-			if (block.GetRowCount() == 0) {
-				continue;
-			}
-			auto column = block.GetColumnCount() == 1 ? block[0]->As<clickhouse::ColumnUInt64>() : nullptr;
-			if (!column) {
-				throw InvalidInputException("%s: unexpected result for the affected-row count (%s)",
-				                            statement.description, statement.count_sql);
-			}
-			count = column->At(0);
-		}
+		count = connection->ExtensionCount(statement.count_sql);
 		if (!statement.sql.empty()) {
 			connection->Execute(statement.sql, statement.settings);
 		}

@@ -63,6 +63,12 @@ SELECT count(*) FROM ch.main.t;
 ----
 2
 
+# "main" is matched case-insensitively, like every other schema name
+query I
+SELECT count(*) FROM ch.MAIN.t;
+----
+2
+
 statement error
 SELECT * FROM ch.test_db.t1;
 ----

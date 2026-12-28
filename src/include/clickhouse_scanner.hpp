@@ -3,6 +3,7 @@
 #include "clickhouse_types.hpp"
 #include "duckdb/common/identifier.hpp"
 #include "duckdb/common/optional_idx.hpp"
+#include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "storage/clickhouse_connection_pool.hpp"
 
@@ -12,7 +13,7 @@ struct ClickhouseScanBindData : public TableFunctionData {
 	//! Pool of the attached catalog, or a private pool for clickhouse_scan() without ATTACH
 	shared_ptr<ClickhouseConnectionPool> pool;
 	//! The catalog entry backing this scan (attached tables only; null for clickhouse_scan() /
-	//! clickhouse_query(), added in Task 9). Required for get_table_entry so that LogicalGet::GetTable()
+	//! clickhouse_query()). Required for get_table_entry so that LogicalGet::GetTable()
 	//! resolves, which UPDATE/DELETE's binder needs before it will even consider planning a write.
 	//! A raw pointer (not optional_ptr) so it stays dereferenceable to a non-const TableCatalogEntry&.
 	TableCatalogEntry *table_entry = nullptr;
@@ -38,6 +39,10 @@ struct ClickhouseScanBindData : public TableFunctionData {
 	//! to_string can surface it after EXPLAIN ANALYZE; DuckDB 2.0 dropped dynamic_to_string.
 	mutable string last_sql;
 
+	//! The table column `column_id`, if filters on it may be pushed into ClickHouse; null otherwise (virtual columns
+	//! included)
+	optional_ptr<const ClickhouseColumnInfo> GetFilterableColumn(column_t column_id) const;
+
 	unique_ptr<FunctionData> Copy() const override;
 	bool Equals(const FunctionData &other) const override;
 };
@@ -51,12 +56,11 @@ public:
 	//! The ClickHouse query for the projected columns, pushed-down filters and ORDER BY / LIMIT
 	static string BuildQuery(const ClickhouseScanBindData &bind_data, const vector<column_t> &column_ids,
 	                         optional_ptr<TableFilterSet> filters);
-	static void SetReturnTypes(const ClickhouseScanBindData &bind_data, vector<LogicalType> &return_types,
-	                           vector<Identifier> &names);
-	static bool IsClickhouseScan(const string &function_name);
-	static bool IsClickhouseScan(const Identifier &function_name) {
-		return IsClickhouseScan(function_name.GetIdentifierName());
-	}
+	//! Sets the columns of `bind_data`, and the matching return types and names, from the result of a query whose
+	//! first two columns are the name and the ClickHouse type of each column
+	static void BindColumns(ClickhouseScanBindData &bind_data, const vector<clickhouse::Block> &blocks,
+	                        vector<LogicalType> &return_types, vector<Identifier> &names);
+	static bool IsClickhouseScan(const Identifier &function_name);
 	//! ch_filter_pushdown
 	static bool FilterPushdownEnabled(ClientContext &context);
 };

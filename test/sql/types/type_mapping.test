@@ -252,3 +252,16 @@ statement error
 SELECT * FROM clickhouse_type_mapping('Decimal64(40)');
 ----
 Malformed ClickHouse type "Decimal64(40)"
+
+# a prepared statement returns its row on every execution
+statement ok
+PREPARE mapping AS SELECT duckdb_type FROM clickhouse_type_mapping('Int32');
+
+loop i 0 2
+
+query I
+EXECUTE mapping;
+----
+INTEGER
+
+endloop

@@ -158,6 +158,12 @@ DELETE FROM ch.w_dml.t WHERE id NOT IN (1, NULL);
 ----
 DELETE on ClickHouse table "w_dml"."t" must filter only the modified table with translatable expressions
 
+# the error names the expression
+statement error
+DELETE FROM ch.w_dml.t WHERE id IS DISTINCT FROM id + 1;
+----
+untranslatable expression
+
 statement error
 DELETE FROM ch.w_dml.t WHERE id = 0 RETURNING id;
 ----

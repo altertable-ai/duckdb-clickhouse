@@ -1,5 +1,6 @@
 #pragma once
 
+#include "clickhouse_connection.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 
@@ -33,7 +34,7 @@ struct ClickhouseDmlStatement {
 	string table_name;
 	//! Query-level settings sent with `sql`: ClickhouseConnection::ExtensionQuerySettings(), plus
 	//! lightweight_deletes_sync or mutations_sync
-	vector<std::pair<string, string>> settings;
+	ClickhouseQuerySettings settings;
 	//! The plan holds prepared-statement parameters without values (PREPARE): nothing was translated and running it
 	//! throws. EXECUTE binds the statement again with the values as constants and plans it anew (the catalog reports
 	//! no catalog version, so DuckDB always rebinds, see PreparedStatementData::RequireRebind)
