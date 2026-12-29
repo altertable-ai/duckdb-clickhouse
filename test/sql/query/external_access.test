@@ -15,7 +15,8 @@ SELECT * FROM clickhouse_scan('host=127.0.0.1 port=1 user=duckdb password=duckdb
 ----
 Reading from ClickHouse is disabled through configuration
 
+# DuckDB versions that check this for every storage extension refuse first, with their own message
 statement error
 ATTACH 'host=127.0.0.1 port=1 user=duckdb password=duckdb database=test_db' AS ch (TYPE clickhouse);
 ----
-Attaching ClickHouse databases is disabled through configuration
+is disabled through configuration
